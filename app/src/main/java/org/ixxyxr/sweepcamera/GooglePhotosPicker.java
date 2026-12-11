@@ -12,6 +12,7 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.IOException;
+import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -32,7 +33,7 @@ import javax.net.ssl.HttpsURLConnection;
 
 final class GooglePhotosPicker {
     static final String TAG = "GooglePhotosPicker";
-    private static final String PAGE = "https://andybak.github.io/cardboard-camera-updated/google-photos/";
+    private static final String PAGE = "https://andybak.github.io/cardboard-camera-updated/google-photos/?v=2";
     private static final int URL_SAFE = Base64.URL_SAFE | Base64.NO_PADDING | Base64.NO_WRAP;
     private static final long REQUEST_AGE = 20 * 60 * 1000;
     private static final long MAX_PHOTO_BYTES = 128L * 1024 * 1024;
@@ -109,13 +110,7 @@ final class GooglePhotosPicker {
     private static Uri download(Context context, JSONObject selected) throws IOException, JSONException {
         String token = selected.getString("token");
         String session = selected.getString("session");
-        URL source = new URL(selected.getString("baseUrl") + "=d");
-        if (!"https".equals(source.getProtocol()) || !source.getHost().matches("lh[0-9]+\\.googleusercontent\\.com")
-                || source.getPort() != -1 || source.getUserInfo() != null || source.getQuery() != null
-                || source.getRef() != null || !source.getPath().startsWith("/p/")) {
-            Log.w(TAG, "Rejected Google Photos media URL format");
-            throw new IOException("Invalid Google Photos download.");
-        }
+        URL source = mediaDownloadUrl(selected.getString("baseUrl"));
         if (!session.matches("[A-Za-z0-9_-]{1,256}") || !token.matches("[A-Za-z0-9._~+/=-]{1,4096}")) {
             Log.w(TAG, "Rejected Google Photos session or token format");
             throw new IOException("Invalid Google Photos download.");
@@ -166,6 +161,25 @@ final class GooglePhotosPicker {
         } finally {
             deleteSession(session, token);
         }
+    }
+
+    private static URL mediaDownloadUrl(String baseUrl) throws IOException {
+        URI media = URI.create(baseUrl);
+        String host = media.getHost();
+        if (!"https".equals(media.getScheme()) || host == null || !host.matches("lh[0-9]+\\.googleusercontent\\.com")) {
+            Log.w(TAG, "Rejected Google Photos media origin: " + host);
+            throw new IOException("Invalid Google Photos download.");
+        }
+        if ((media.getPort() != -1 && media.getPort() != 443) || media.getRawUserInfo() != null
+                || media.getRawFragment() != null || media.getRawPath().length() <= 1) {
+            Log.w(TAG, "Rejected Google Photos media URL structure");
+            throw new IOException("Invalid Google Photos download.");
+        }
+        // The Picker issues opaque image paths. Apply the download suffix before any query.
+        int queryStart = baseUrl.indexOf('?');
+        String download = queryStart < 0 ? baseUrl + "=d"
+                : baseUrl.substring(0, queryStart) + "=d" + baseUrl.substring(queryStart);
+        return new URL(download);
     }
 
     private static HttpsURLConnection connect(URL url, String token) throws IOException {
