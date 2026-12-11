@@ -120,6 +120,10 @@ if [[ -n "$original" ]]; then
         zip -0q "$temporary/unsigned.apk" "$lib"
     )
 else
+    openxr="$temporary/openxr"
+    mkdir "$openxr"
+    openxr_aar=$("$root/scripts/fetch-openxr-sdk.sh")
+    unzip -q "$openxr_aar" 'prefab/modules/headers/include/*' 'jni/*/libopenxr_loader.so' -d "$openxr"
     ndk=${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}
     if [[ -z "$ndk" ]]; then
         for candidate in "$sdk"/ndk/* "$sdk/../NDK"; do
@@ -146,6 +150,7 @@ else
         fi
         mkdir -p "$temporary/dex/lib/$abi"
         cp "$native_build/libsweepjpeg.so" "$temporary/dex/lib/$abi/libsweepjpeg.so"
+        cp "$openxr/jni/$abi/libopenxr_loader.so" "$temporary/dex/lib/$abi/"
         if [[ -f "$gvr/jni/$abi/libgvr.so" ]]; then
             cp "$gvr/jni/$abi/libgvr.so" "$temporary/dex/lib/$abi/libgvr.so"
         fi
