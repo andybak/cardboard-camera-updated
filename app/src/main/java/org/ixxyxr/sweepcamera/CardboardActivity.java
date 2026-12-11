@@ -238,7 +238,9 @@ public final class CardboardActivity extends GvrActivity {
         loader.execute(() -> {
             try {
                 var mode = handheld ? PanoramaPhoto.ViewMode.HANDHELD : PanoramaPhoto.ViewMode.STEREO;
-                PanoramaPhoto.Media media = PanoramaPhoto.load(this, uri, mode);
+                boolean fromPicker = uri.equals(getIntent().getData())
+                        && getIntent().getBooleanExtra(PanoramaActivity.FROM_PHOTO_PICKER, false);
+                PanoramaPhoto.Media media = PanoramaPhoto.load(this, uri, mode, fromPicker);
                 PanoramaPhoto geometry = media.geometry();
                 float offset = initial && !Float.isNaN(heading) ? heading
                         : geometry.heading() + (initial ? 0 : heading);

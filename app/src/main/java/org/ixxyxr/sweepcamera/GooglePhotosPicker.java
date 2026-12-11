@@ -2,9 +2,11 @@ package org.ixxyxr.sweepcamera;
 
 import android.content.Context;
 import android.content.pm.PackageManager;
+import android.graphics.BitmapFactory;
 import android.net.Uri;
 import android.os.SystemClock;
 import android.util.Base64;
+import android.util.Log;
 
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -29,6 +31,7 @@ import javax.crypto.spec.SecretKeySpec;
 import javax.net.ssl.HttpsURLConnection;
 
 final class GooglePhotosPicker {
+    static final String TAG = "GooglePhotosPicker";
     private static final String PAGE = "https://andybak.github.io/cardboard-camera-updated/google-photos/";
     private static final int URL_SAFE = Base64.URL_SAFE | Base64.NO_PADDING | Base64.NO_WRAP;
     private static final long REQUEST_AGE = 20 * 60 * 1000;
@@ -73,6 +76,7 @@ final class GooglePhotosPicker {
             if (signIn == null || SystemClock.elapsedRealtime() > signIn.expires()
                     || !MessageDigest.isEqual(state.getBytes(StandardCharsets.US_ASCII),
                             signIn.state().getBytes(StandardCharsets.US_ASCII))) {
+                Log.w(TAG, "Selection has no matching pending request");
                 throw new IOException("Google Photos selection has expired. Open Cloud photos to try again.");
             }
         }
@@ -92,6 +96,7 @@ final class GooglePhotosPicker {
             if (pending != signIn) throw new IOException("Google Photos selection has already been used.");
             pending = null;
         }
+        Log.d(TAG, "Received picker selection");
         return download(context, selected);
     }
 
@@ -107,8 +112,12 @@ final class GooglePhotosPicker {
         URL source = new URL(selected.getString("baseUrl") + "=d");
         if (!"https".equals(source.getProtocol()) || !source.getHost().matches("lh[0-9]+\\.googleusercontent\\.com")
                 || source.getPort() != -1 || source.getUserInfo() != null || source.getQuery() != null
-                || source.getRef() != null || !source.getPath().startsWith("/p/")
-                || !session.matches("[A-Za-z0-9_-]{1,256}") || !token.matches("[A-Za-z0-9._~+/=-]{1,4096}")) {
+                || source.getRef() != null || !source.getPath().startsWith("/p/")) {
+            Log.w(TAG, "Rejected Google Photos media URL format");
+            throw new IOException("Invalid Google Photos download.");
+        }
+        if (!session.matches("[A-Za-z0-9_-]{1,256}") || !token.matches("[A-Za-z0-9._~+/=-]{1,4096}")) {
+            Log.w(TAG, "Rejected Google Photos session or token format");
             throw new IOException("Invalid Google Photos download.");
         }
 
@@ -119,8 +128,13 @@ final class GooglePhotosPicker {
         try {
             HttpsURLConnection connection = connect(source, token);
             try {
-                if (connection.getResponseCode() != 200 || connection.getContentLengthLong() > MAX_PHOTO_BYTES) {
+                int code = connection.getResponseCode();
+                if (code != 200) {
+                    Log.w(TAG, "Google Photos media download returned HTTP " + code);
                     throw new IOException("Google Photos could not download this image.");
+                }
+                if (connection.getContentLengthLong() > MAX_PHOTO_BYTES) {
+                    throw new IOException("This panorama is too large to open.");
                 }
                 try (var input = connection.getInputStream(); var output = Files.newOutputStream(photo)) {
                     byte[] buffer = new byte[64 * 1024];
@@ -135,11 +149,16 @@ final class GooglePhotosPicker {
                 connection.disconnect();
             }
             Uri uri = PickedPanoramaProvider.uri(id);
-            try {
-                PanoramaPhoto.read(PanoramaPhoto.open(context, uri));
-            } catch (IOException invalid) {
-                if (!PanoramaPhoto.isNothingSweep(context, uri)) throw new IOException("Choose a panorama JPEG.", invalid);
+            try (var input = PanoramaPhoto.open(context, uri)) {
+                var bounds = new BitmapFactory.Options();
+                bounds.inJustDecodeBounds = true;
+                BitmapFactory.decodeStream(input, null, bounds);
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0 || !"image/jpeg".equals(bounds.outMimeType)) {
+                    Log.w(TAG, "Downloaded data is not a readable JPEG");
+                    throw new IOException("Google Photos did not return a readable JPEG.");
+                }
             }
+            Log.d(TAG, "Downloaded selected JPEG");
             return uri;
         } catch (IOException | RuntimeException failure) {
             Files.deleteIfExists(photo);

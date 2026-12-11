@@ -68,12 +68,12 @@ record PanoramaPhoto(int fullWidth, int fullHeight, int left, int top, int width
         throw new IOException("This photo has no panorama geometry.");
     }
 
-    static Media load(Context context, Uri photo, ViewMode mode) throws IOException {
+    static Media load(Context context, Uri photo, ViewMode mode, boolean fromPicker) throws IOException {
         PanoramaPhoto geometry;
         try {
             geometry = read(open(context, photo));
         } catch (IOException invalid) {
-            if (!isNothingSweep(context, photo)) throw invalid;
+            if (!fromPicker && !isNothingSweep(context, photo)) throw invalid;
             Bitmap image = decodeCameraSweep(context, photo);
             return new Media(estimateSweepGeometry(image.getWidth(), image.getHeight()), image, image, null);
         }

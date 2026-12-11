@@ -42,7 +42,8 @@ public final class PanoramaActivity extends Activity {
         Button more = control("⋮");
         more.setContentDescription("Photo options");
         more.setEnabled(false);
-        if (getIntent().getBooleanExtra(FROM_PHOTO_PICKER, false)) more.setVisibility(View.GONE);
+        boolean fromPicker = getIntent().getBooleanExtra(FROM_PHOTO_PICKER, false);
+        if (fromPicker) more.setVisibility(View.GONE);
         controls.addView(more);
         root.addView(controls, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP));
         root.setOnApplyWindowInsetsListener((view, insets) -> {
@@ -69,11 +70,12 @@ public final class PanoramaActivity extends Activity {
         }
         cardboard.setOnClickListener(v -> startActivity(new Intent(this, CardboardActivity.class)
                 .setData(photo).addFlags(getIntent().getFlags() & Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                .putExtra(FROM_PHOTO_PICKER, fromPicker)
                 .putExtra(CardboardActivity.HEADING, preview.heading())));
         more.setOnClickListener(v -> showPhotoOptions(more, photo));
         loader.execute(() -> {
             try {
-                PanoramaPhoto.Media media = PanoramaPhoto.load(this, photo, PanoramaPhoto.ViewMode.FLAT);
+                PanoramaPhoto.Media media = PanoramaPhoto.load(this, photo, PanoramaPhoto.ViewMode.FLAT, fromPicker);
                 runOnUiThread(() -> {
                     if (isFinishing() || isDestroyed()) {
                         media.left().recycle();

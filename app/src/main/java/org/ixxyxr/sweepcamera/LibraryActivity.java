@@ -310,10 +310,10 @@ public final class LibraryActivity extends Activity {
                     if (!isFinishing() && !isDestroyed()) openPhoto(photo, true);
                 });
             } catch (IOException | GeneralSecurityException | JSONException | RuntimeException unavailable) {
+                android.util.Log.w(GooglePhotosPicker.TAG, "Could not load selection: " + unavailable.getClass().getSimpleName());
                 runOnUiThread(() -> {
                     if (isFinishing() || isDestroyed()) return;
-                    Toast.makeText(this, "Could not open the Google Photos selection. Choose a panorama JPEG.",
-                            Toast.LENGTH_LONG).show();
+                    Toast.makeText(this, "Could not open the Google Photos selection.", Toast.LENGTH_LONG).show();
                 });
             }
         });

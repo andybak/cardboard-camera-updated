@@ -69,7 +69,8 @@ public final class OpenXrActivity extends Activity {
         boolean opened = false;
         try {
             System.loadLibrary("panorama_openxr");
-            PanoramaPhoto.Media media = PanoramaPhoto.load(this, photo, PanoramaPhoto.ViewMode.STEREO);
+            boolean fromPicker = getIntent().getBooleanExtra(PanoramaActivity.FROM_PHOTO_PICKER, false);
+            PanoramaPhoto.Media media = PanoramaPhoto.load(this, photo, PanoramaPhoto.ViewMode.STEREO, fromPicker);
             try {
                 if (closeRequested) return;
                 byte[] recording = media.audio();
