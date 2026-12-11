@@ -142,6 +142,7 @@ else
         if ! {
             cmake -S "$sources_root/cpp" -B "$native_build" -DCMAKE_BUILD_TYPE=Release \
                 -DCMAKE_TOOLCHAIN_FILE="$ndk/build/cmake/android.toolchain.cmake" \
+                -DOPENXR_ANDROID_AAR_DIR="$openxr" \
                 -DANDROID_ABI="$abi" -DANDROID_PLATFORM="android-$min_sdk" -DANDROID_STL=c++_static \
                 && cmake --build "$native_build" --parallel 4
         } > "$native_build.log" 2>&1; then
@@ -150,6 +151,7 @@ else
         fi
         mkdir -p "$temporary/dex/lib/$abi"
         cp "$native_build/libsweepjpeg.so" "$temporary/dex/lib/$abi/libsweepjpeg.so"
+        cp "$native_build/libpanorama_openxr.so" "$temporary/dex/lib/$abi/"
         cp "$openxr/jni/$abi/libopenxr_loader.so" "$temporary/dex/lib/$abi/"
         if [[ -f "$gvr/jni/$abi/libgvr.so" ]]; then
             cp "$gvr/jni/$abi/libgvr.so" "$temporary/dex/lib/$abi/libgvr.so"

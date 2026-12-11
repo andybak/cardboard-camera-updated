@@ -1,6 +1,6 @@
 # Cardboard Camera Updated
 
-An unofficial Android app that captures stereoscopic panoramas with optional sound in the Cardboard Camera `.vr.jpg` format. It includes a flat touch viewer and a stereo Cardboard viewer.
+An unofficial Android app that captures stereoscopic panoramas with optional sound in the Cardboard Camera `.vr.jpg` format. On phones, panoramas open in a handheld gyro viewer with flat and stereo Cardboard modes. On compatible OpenXR headsets, the gallery opens as an Android panel and tapping a panorama enters the immersive viewer. Press B or Y on Quest controllers to return to the gallery.
 
 ## Build a debug APK
 
@@ -23,7 +23,7 @@ The shell build runs on macOS or Linux with Bash, CMake, a C++ build tool, curl,
 ./scripts/build-apk.sh
 ```
 
-The script verifies the Google VR archive before using it and writes a signed debug APK to `build/cardboard-camera-debug.apk`. Set `ANDROID_NDK_HOME` if the NDK is installed separately from the Android SDK.
+The script verifies the Google VR and Khronos OpenXR archives before using them and writes a signed debug APK to `build/cardboard-camera-debug.apk`. Set `ANDROID_NDK_HOME` if the NDK is installed separately from the Android SDK.
 
 ## Optional capture checks
 

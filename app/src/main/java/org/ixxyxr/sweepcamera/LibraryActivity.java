@@ -80,6 +80,10 @@ public final class LibraryActivity extends Activity {
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         if (Build.VERSION.SDK_INT >= 30) getWindow().setDecorFitsSystemWindows(false);
+        PackageManager packages = getPackageManager();
+        boolean headset = OpenXrActivity.isSupported(this);
+        boolean canCapture = !headset && packages.hasSystemFeature(PackageManager.FEATURE_CAMERA)
+                && packages.hasSystemFeature(PackageManager.FEATURE_SENSOR_GYROSCOPE);
 
         LinearLayout root = new LinearLayout(this);
         root.setBackgroundColor(BACKGROUND);
@@ -100,15 +104,17 @@ public final class LibraryActivity extends Activity {
         title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         title.setAccessibilityHeading(true);
         header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
-        Button settings = button("Settings", 0xff292d40, Color.WHITE);
-        settings.setOnClickListener(v -> new CaptureSettings(this).show(this));
-        header.addView(settings, new LinearLayout.LayoutParams(dp(100), dp(48)));
+        if (canCapture) {
+            Button settings = button("Settings", 0xff292d40, Color.WHITE);
+            settings.setOnClickListener(v -> new CaptureSettings(this).show(this));
+            header.addView(settings, new LinearLayout.LayoutParams(dp(100), dp(48)));
+        }
         root.addView(header, new LinearLayout.LayoutParams(-1, dp(72)));
 
         LinearLayout galleryActions = new LinearLayout(this);
         galleryActions.setGravity(Gravity.END);
         if (hasPhotoPicker()) {
-            Button cloudPhotos = button("Cloud photos", 0xff292d40, Color.WHITE);
+            Button cloudPhotos = button(headset ? "Browse photos" : "Cloud photos", 0xff292d40, Color.WHITE);
             cloudPhotos.setOnClickListener(v -> openPhotoPicker());
             var openLayout = new LinearLayout.LayoutParams(0, dp(48), 1);
             openLayout.setMarginEnd(dp(8));
@@ -136,20 +142,37 @@ public final class LibraryActivity extends Activity {
         grid.setEmptyView(empty);
         root.addView(library, new LinearLayout.LayoutParams(-1, 0, 1));
 
-        capture = button("New panorama", ACCENT, BACKGROUND);
-        capture.setOnClickListener(v -> {
-            capture.setEnabled(false);
-            startActivityForResult(new Intent(this, CaptureActivity.class), TAKE_PANORAMA);
-        });
-        var actionLayout = new LinearLayout.LayoutParams(-1, dp(56));
-        actionLayout.setMargins(0, dp(14), 0, dp(18));
-        root.addView(capture, actionLayout);
+        if (canCapture) {
+            capture = button("New panorama", ACCENT, BACKGROUND);
+            capture.setOnClickListener(v -> {
+                capture.setEnabled(false);
+                startActivityForResult(new Intent(this, CaptureActivity.class), TAKE_PANORAMA);
+            });
+            var actionLayout = new LinearLayout.LayoutParams(-1, dp(56));
+            actionLayout.setMargins(0, dp(14), 0, dp(18));
+            root.addView(capture, actionLayout);
+        }
         setContentView(root);
 
         if (state == null && !hasFullPhotoAccess() && !hasSelectedPhotoAccess()
                 && !getPreferences(MODE_PRIVATE).getBoolean(ASKED_PHOTO_ACCESS, false)) {
             requestPhotoAccess();
         }
+        if (state == null) showFlatFallback(getIntent());
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        showFlatFallback(intent);
+    }
+
+    private void showFlatFallback(Intent request) {
+        if (!request.getBooleanExtra(OpenXrActivity.SHOW_FLAT_FALLBACK, false) || request.getData() == null) return;
+        Toast.makeText(this, "OpenXR is unavailable. Opening in flat view.", Toast.LENGTH_SHORT).show();
+        startActivity(new Intent(this, PanoramaActivity.class).setData(request.getData())
+                .addFlags(request.getFlags() & Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                .putExtra(PanoramaActivity.FROM_PHOTO_PICKER,
+                        request.getBooleanExtra(PanoramaActivity.FROM_PHOTO_PICKER, false)));
     }
 
     @Override protected void onStart() {
@@ -160,7 +183,7 @@ public final class LibraryActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
-        capture.setEnabled(true);
+        if (capture != null) capture.setEnabled(true);
         updatePhotoAccess();
         refreshPhotos();
     }
@@ -349,14 +372,19 @@ public final class LibraryActivity extends Activity {
     }
 
     private void openPhoto(Uri photo, boolean fromPicker) {
-        boolean handheld = CardboardActivity.isSupported();
-        Intent viewer = new Intent(this, handheld ? CardboardActivity.class : PanoramaActivity.class)
+        boolean openXr = OpenXrActivity.isSupported(this);
+        boolean handheld = !openXr && CardboardActivity.isSupported()
+                && getPackageManager().hasSystemFeature(PackageManager.FEATURE_SENSOR_GYROSCOPE);
+        Class<? extends Activity> target = openXr ? OpenXrActivity.class
+                : handheld ? CardboardActivity.class : PanoramaActivity.class;
+        Intent viewer = new Intent(this, target)
                 .setData(photo).putExtra(CardboardActivity.HANDHELD, handheld);
         if (fromPicker) {
             viewer.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     .putExtra(PanoramaActivity.FROM_PHOTO_PICKER, true);
         }
-        startActivity(viewer);
+        if (openXr) OpenXrActivity.launch(this, viewer);
+        else startActivity(viewer);
     }
 
     private TextView text(String copy, int size) {

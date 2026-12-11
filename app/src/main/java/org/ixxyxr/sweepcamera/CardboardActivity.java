@@ -3,9 +3,7 @@ package org.ixxyxr.sweepcamera;
 import android.app.Activity;
 import android.content.Intent;
 import android.graphics.Bitmap;
-import android.media.AudioAttributes;
 import android.media.AudioManager;
-import android.media.MediaPlayer;
 import android.net.Uri;
 import android.opengl.GLES20;
 import android.opengl.GLUtils;
@@ -28,12 +26,10 @@ import com.google.vr.sdk.base.GvrView;
 import com.google.vr.sdk.base.HeadTransform;
 import com.google.vr.sdk.base.Viewport;
 
-import java.io.FileInputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
-import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
@@ -56,8 +52,7 @@ public final class CardboardActivity extends GvrActivity {
     private float pickerHeading;
     private boolean loading;
     private boolean browsing;
-    private MediaPlayer audio;
-    private boolean audioReady;
+    private final PanoramaAudio audio = new PanoramaAudio(this);
     private boolean transitionDone;
     private boolean resumed;
 
@@ -191,7 +186,7 @@ public final class CardboardActivity extends GvrActivity {
         if (!browsing) {
             browsing = true;
             pickerHeading = renderer.viewHeading;
-            if (audioReady && audio.isPlaying()) audio.pause();
+            playAudio();
             loadPage();
             return;
         }
@@ -255,7 +250,8 @@ public final class CardboardActivity extends GvrActivity {
                     }
                     renderer.photo = new StereoRenderer.Photo(geometry, media.left(), media.right(), offset);
                     if (opening != null) opening.setVisibility(View.GONE);
-                    openAudio(media.audio());
+                    audio.open(media.audio());
+                    playAudio();
                     loading = false;
                 });
             } catch (IOException | RuntimeException invalid) {
@@ -278,53 +274,18 @@ public final class CardboardActivity extends GvrActivity {
 
     @Override protected void onPause() {
         resumed = false;
-        if (audioReady && audio.isPlaying()) audio.pause();
+        playAudio();
         super.onPause();
     }
 
     @Override protected void onDestroy() {
         loader.shutdownNow();
-        if (audio != null) audio.release();
-        audio = null;
+        audio.close();
         super.onDestroy();
     }
 
-    private void openAudio(byte[] bytes) {
-        if (audio != null) audio.release();
-        audio = null;
-        audioReady = false;
-        if (bytes == null || bytes.length == 0) return;
-        try {
-            var file = Files.createTempFile(getCacheDir().toPath(), "panorama-", ".m4a");
-            try {
-                Files.write(file, bytes);
-                audio = new MediaPlayer();
-                audio.setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build());
-                try (var source = new FileInputStream(file.toFile())) {
-                    audio.setDataSource(source.getFD());
-                }
-                audio.setOnPreparedListener(player -> {
-                    if (player != audio) return;
-                    audioReady = true;
-                    player.setLooping(true);
-                    playAudio();
-                });
-                audio.setOnErrorListener((player, what, extra) -> {
-                    if (player == audio) audioReady = false;
-                    return true;
-                });
-                audio.prepareAsync();
-            } finally {
-                Files.deleteIfExists(file);
-            }
-        } catch (IOException | RuntimeException failure) {
-            if (audio != null) audio.release();
-            audio = null;
-        }
-    }
-
     private void playAudio() {
-        if (resumed && transitionDone && !browsing && audioReady && !audio.isPlaying()) audio.start();
+        audio.setPlaying(resumed && transitionDone && !browsing);
     }
 
     private static final class StereoRenderer implements GvrView.StereoRenderer {
