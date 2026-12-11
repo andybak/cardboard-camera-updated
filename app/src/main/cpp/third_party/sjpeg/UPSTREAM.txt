@@ -1,0 +1,10 @@
+Source repository: https://github.com/webmproject/sjpeg
+Revision: a071160d318e5c654fec1c3dd30aeaed9da9b5f9 (December 2017)
+
+The encoder source files, AUTHORS, and COPYING are unmodified from this
+revision. A copy of COPYING is included in APK assets/licenses/sjpeg.txt.
+
+The native Cardboard Camera wrapper calls its encoder with quality 90,
+compression method 5, and its 4:4:4 flag disabled. SweepJpeg.cpp supplies
+the equivalent options to the public Sjpeg API. The proprietary encoder's
+exact internal revision has not been established.

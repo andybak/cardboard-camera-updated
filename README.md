@@ -1,0 +1,38 @@
+# Cardboard Camera Updated
+
+An unofficial Android app that captures stereoscopic panoramas with optional sound in the Cardboard Camera `.vr.jpg` format. It includes a flat touch viewer and a stereo Cardboard viewer.
+
+## Build a debug APK
+
+Install JDK 17 and the Android SDK command-line tools. Set `JAVA_HOME` and `ANDROID_HOME` to those installations, accept the Android SDK licences, and install the build components.
+
+```sh
+sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
+./gradlew :app:assembleDebug
+```
+
+The Windows wrapper is `gradlew.bat`. Android Studio can also open the repository root and build the `app` module. The debug APK is written to `app/build/outputs/apk/debug/app-debug.apk` and supports Android 10 and later.
+
+Gradle downloads Google VR SDK 1.190.0 from the pinned upstream revision. The native JPEG encoder sources and third-party notices are included in the repository. The original Cardboard Camera APK is only needed for optional reference comparisons. [Google VR SDK release](https://github.com/googlevr/gvr-android-sdk/releases/tag/v1.190.0)
+
+### Build without Gradle
+
+The shell build runs on macOS or Linux with Bash, CMake, a C++ build tool, curl, and the Android components listed above.
+
+```sh
+./scripts/build-apk.sh
+```
+
+The script verifies the Google VR archive before using it and writes a signed debug APK to `build/cardboard-camera-debug.apk`. Set `ANDROID_NDK_HOME` if the NDK is installed separately from the Android SDK.
+
+## Optional capture checks
+
+The `scripts`, `checks`, `replay`, and `reference` directories contain the capture replay and comparison tools. The scripts below also require Python 3 and FFmpeg. Use a Cardboard Camera photo with audio as the check fixture and supply your own copy of the original APK to build the ARMv7 reference harness.
+
+```sh
+./scripts/check-capture.sh /path/to/reference.vr.jpg
+./scripts/build-apk.sh replay
+./scripts/build-apk.sh reference /path/to/original-cardboard-camera.apk
+```
+
+Use `./scripts/make-replay-fixture.sh recording.zip` to generate a synthetic recording and `./scripts/replay-capture.sh recording.zip output.vr.jpg` to process a recording on the host.

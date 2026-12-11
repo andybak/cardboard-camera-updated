@@ -1,0 +1,2 @@
+gradlew.bat text eol=crlf
+app/src/main/assets/licenses/google-vr.txt whitespace=-blank-at-eol,-blank-at-eof

@@ -1,0 +1,15 @@
+/.gradle/
+/.idea/
+/local.properties
+/build/
+/app/build/
+/app/.cxx/
+/app/libs/sdk-base-1.190.0.aar
+/decompiled/
+/*.apk
+/*.vr.jpg
+/*.zip
+*.iml
+*.jks
+*.keystore
+.DS_Store
