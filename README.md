@@ -2,6 +2,8 @@
 
 An unofficial Android app that captures stereoscopic panoramas with optional sound in the Cardboard Camera `.vr.jpg` format. On phones, panoramas open in a handheld gyro viewer with flat and stereo Cardboard modes. On compatible OpenXR headsets, the gallery opens as an Android panel and tapping a panorama enters the immersive viewer. On Quest, move either thumbstick left or right to turn, and press B or Y to return to the gallery.
 
+On Quest 3 and 3S with passthrough camera access, select **New panorama**, then press A or X to start a sweep. Turn slowly while keeping your head level and press A or X again to save. B or Y cancels the sweep. Captures appear in the same gallery as phone panoramas.
+
 ## Build a debug APK
 
 Install JDK 17 and the Android SDK command-line tools. Set `JAVA_HOME` and `ANDROID_HOME` to those installations, accept the Android SDK licences, and install the build components.

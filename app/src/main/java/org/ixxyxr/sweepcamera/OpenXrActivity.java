@@ -21,6 +21,7 @@ import java.util.concurrent.Executors;
 
 public final class OpenXrActivity extends Activity {
     static final String SHOW_FLAT_FALLBACK = "showFlatFallback";
+    static final String CAPTURE = "capture";
     private static final String QUEST = "oculus.hardware.standalone_vr";
     private static final String TAG = "PanoramaOpenXR";
 
@@ -29,6 +30,8 @@ public final class OpenXrActivity extends Activity {
     private volatile boolean closeRequested;
     private boolean resumed;
     private boolean focused;
+    private QuestCapture questCapture;
+    private String captureNotice;
 
     static boolean isSupported(Context context) {
         PackageManager packages = context.getPackageManager();
@@ -52,7 +55,8 @@ public final class OpenXrActivity extends Activity {
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         Uri photo = getIntent().getData();
-        if (photo == null) {
+        boolean capture = getIntent().getBooleanExtra(CAPTURE, false) && QuestCamera.isSupported();
+        if (photo == null && !capture) {
             returnToBrowser(false);
             return;
         }
@@ -62,7 +66,30 @@ public final class OpenXrActivity extends Activity {
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT,
                     this::requestClose);
         }
-        viewer.execute(() -> showPanorama(photo));
+        if (capture) {
+            questCapture = new QuestCapture(this);
+            viewer.execute(this::showCapture);
+        } else {
+            viewer.execute(() -> showPanorama(photo));
+        }
+    }
+
+    private void showCapture() {
+        boolean opened = false;
+        try {
+            System.loadLibrary("panorama_openxr");
+            opened = runOpenXrCapture();
+        } catch (RuntimeException | LinkageError unavailable) {
+            Log.w(TAG, "Could not start immersive capture", unavailable);
+        } finally {
+            boolean failed = !opened;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                questCapture.close();
+                if (failed && captureNotice == null) captureNotice = "Could not start Quest capture. Check that passthrough is enabled.";
+                returnToBrowser(false);
+            });
+        }
     }
 
     private void showPanorama(Uri photo) {
@@ -121,11 +148,13 @@ public final class OpenXrActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         resumed = true;
+        if (questCapture != null) questCapture.setActive(focused);
         audio.setPlaying(focused);
     }
 
     @Override protected void onPause() {
         resumed = false;
+        if (questCapture != null) questCapture.setActive(false);
         audio.setPlaying(false);
         super.onPause();
     }
@@ -133,6 +162,7 @@ public final class OpenXrActivity extends Activity {
     @Override protected void onDestroy() {
         closeRequested = true;
         viewer.shutdown();
+        if (questCapture != null) questCapture.close();
         audio.close();
         super.onDestroy();
     }
@@ -142,6 +172,12 @@ public final class OpenXrActivity extends Activity {
     }
 
     private void requestClose() {
+        if (questCapture != null) questCapture.action(true);
+        else closeRequested = true;
+    }
+
+    void finishCapture(String notice) {
+        captureNotice = notice;
         closeRequested = true;
     }
 
@@ -157,8 +193,27 @@ public final class OpenXrActivity extends Activity {
         runOnUiThread(() -> {
             if (isFinishing() || isDestroyed()) return;
             focused = hasFocus;
+            if (questCapture != null) questCapture.setActive(resumed && focused && !closeRequested);
             audio.setPlaying(resumed && focused && !closeRequested);
         });
+    }
+
+    // Called from the OpenXR render thread.
+    @SuppressWarnings("unused")
+    private void onXrCaptureAction(boolean back) {
+        runOnUiThread(() -> {
+            if (!isFinishing() && !isDestroyed() && !closeRequested) questCapture.action(back);
+        });
+    }
+
+    @SuppressWarnings("unused")
+    private void onXrHeadPose(long monotonicNanos, float x, float y, float z, float w, float px, float py, float pz) {
+        questCapture.recordPose(monotonicNanos, x, y, z, w, px, py, pz);
+    }
+
+    @SuppressWarnings("unused")
+    private Bitmap takeCaptureHud() {
+        return questCapture.takeHud();
     }
 
     private void returnToBrowser(boolean useFlatViewer) {
@@ -170,6 +225,7 @@ public final class OpenXrActivity extends Activity {
             if (useFlatViewer) {
                 copyPhoto(panel).putExtra(SHOW_FLAT_FALLBACK, true);
             }
+            if (captureNotice != null) panel.putExtra(LibraryActivity.CAPTURE_NOTICE, captureNotice);
             var pending = PendingIntent.getActivity(this, 0, panel,
                     PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
             startActivity(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
@@ -191,4 +247,6 @@ public final class OpenXrActivity extends Activity {
 
     private native boolean runOpenXr(Bitmap left, Bitmap right, float horizontal, float upper, float lower,
                                      float centerFromHeading);
+
+    private native boolean runOpenXrCapture();
 }

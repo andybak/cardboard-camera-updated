@@ -57,6 +57,8 @@ public final class LibraryActivity extends Activity {
     private static final int TAKE_PANORAMA = 1;
     private static final int READ_PHOTOS = 2;
     private static final int PICK_PANORAMA = 3;
+    private static final int QUEST_CAMERA_ACCESS = 4;
+    private static final int QUEST_AUDIO_ACCESS = 5;
     private static final String ASKED_PHOTO_ACCESS = "askedPhotoAccess";
     private static final int BACKGROUND = 0xff151823;
     private static final int ACCENT = 0xffc8caff;
@@ -90,8 +92,9 @@ public final class LibraryActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 30) getWindow().setDecorFitsSystemWindows(false);
         PackageManager packages = getPackageManager();
         boolean headset = OpenXrActivity.isSupported(this);
-        boolean canCapture = !headset && packages.hasSystemFeature(PackageManager.FEATURE_CAMERA)
-                && packages.hasSystemFeature(PackageManager.FEATURE_SENSOR_GYROSCOPE);
+        boolean questCapture = headset && QuestCamera.isSupported();
+        boolean canCapture = questCapture || (!headset && packages.hasSystemFeature(PackageManager.FEATURE_CAMERA)
+                && packages.hasSystemFeature(PackageManager.FEATURE_SENSOR_GYROSCOPE));
 
         LinearLayout root = new LinearLayout(this);
         root.setBackgroundColor(BACKGROUND);
@@ -162,8 +165,11 @@ public final class LibraryActivity extends Activity {
         if (canCapture) {
             capture = button("New panorama", ACCENT, BACKGROUND);
             capture.setOnClickListener(v -> {
-                capture.setEnabled(false);
-                startActivityForResult(new Intent(this, CaptureActivity.class), TAKE_PANORAMA);
+                if (questCapture) openQuestCapture();
+                else {
+                    capture.setEnabled(false);
+                    startActivityForResult(new Intent(this, CaptureActivity.class), TAKE_PANORAMA);
+                }
             });
             var actionLayout = new LinearLayout.LayoutParams(-1, dp(56));
             actionLayout.setMargins(0, dp(14), 0, dp(18));
@@ -185,6 +191,8 @@ public final class LibraryActivity extends Activity {
     }
 
     private void handleViewerIntent(Intent request) {
+        String notice = request.getStringExtra(CAPTURE_NOTICE);
+        if (notice != null) Toast.makeText(this, notice, Toast.LENGTH_LONG).show();
         if (GooglePhotosPicker.isReturn(request.getData())) {
             openGooglePhotos(request.getData());
             return;
@@ -258,7 +266,33 @@ public final class LibraryActivity extends Activity {
         if (request == READ_PHOTOS) {
             updatePhotoAccess();
             refreshPhotos();
+        } else if (request == QUEST_CAMERA_ACCESS) {
+            if (hasQuestCameraAccess()) openQuestCapture();
+            else Toast.makeText(this, "Allow headset camera access to take a panorama.", Toast.LENGTH_LONG).show();
+        } else if (request == QUEST_AUDIO_ACCESS && hasQuestCameraAccess()) {
+            launchQuestCapture();
         }
+    }
+
+    private boolean hasQuestCameraAccess() {
+        return checkSelfPermission(QuestCamera.PERMISSION) == PackageManager.PERMISSION_GRANTED
+                || checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void openQuestCapture() {
+        if (!hasQuestCameraAccess()) {
+            requestPermissions(new String[]{QuestCamera.PERMISSION}, QUEST_CAMERA_ACCESS);
+        } else if (new CaptureSettings(this).sound()
+                && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, QUEST_AUDIO_ACCESS);
+        } else {
+            launchQuestCapture();
+        }
+    }
+
+    private void launchQuestCapture() {
+        capture.setEnabled(false);
+        OpenXrActivity.launch(this, new Intent(this, OpenXrActivity.class).putExtra(OpenXrActivity.CAPTURE, true));
     }
 
     private void updatePhotoAccess() {

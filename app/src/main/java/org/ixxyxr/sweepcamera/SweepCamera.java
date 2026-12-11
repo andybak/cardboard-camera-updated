@@ -52,6 +52,7 @@ final class SweepCamera implements AutoCloseable {
     private final Context context;
     private final SurfaceTexture texture;
     private final Listener listener;
+    private final PoseTimeline headsetPoses;
     private final HandlerThread thread = new HandlerThread("Sweep camera");
     private final Handler worker;
     private final FrameClock frameClock = new FrameClock();
@@ -88,9 +89,19 @@ final class SweepCamera implements AutoCloseable {
     private int lastShownDegrees;
 
     SweepCamera(Context context, SurfaceTexture texture, Listener listener) {
+        this(context, texture, null, listener);
+    }
+
+    SweepCamera(Context context, PoseTimeline headsetPoses, Listener listener) {
+        this(context, null, headsetPoses, listener);
+    }
+
+    private SweepCamera(Context context, SurfaceTexture texture, PoseTimeline headsetPoses, Listener listener) {
         this.context = context.getApplicationContext();
         this.texture = texture;
         this.listener = listener;
+        this.headsetPoses = headsetPoses;
+        useCameraTexture = texture != null;
         thread.start();
         worker = new Handler(thread.getLooper());
         worker.post(this::open);
@@ -105,8 +116,27 @@ final class SweepCamera implements AutoCloseable {
             CameraManager manager = context.getSystemService(CameraManager.class);
             String cameraId = null;
             float widest = Float.POSITIVE_INFINITY;
+            int priority = 0;
             for (String id : manager.getCameraIdList()) {
                 CameraCharacteristics info = manager.getCameraCharacteristics(id);
+                if (headsetPoses != null) {
+                    int candidate = QuestCamera.priority(info);
+                    if (candidate <= priority) continue;
+                    StreamConfigurationMap streams = info.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+                    if (streams == null) continue;
+                    Size[] sizes = streams.getOutputSizes(ImageFormat.YUV_420_888);
+                    Size size = chooseSize(sizes, 1728, 1728, 1);
+                    var mount = QuestCamera.mount(info);
+                    if (size == null || mount == null || QuestCamera.calibration(info, size, null) == null) continue;
+                    cameraId = id;
+                    priority = candidate;
+                    characteristics = info;
+                    headsetPoses.setCameraMount(mount);
+                    activeStreams = new CameraStreams(size, null);
+                    Size smaller = chooseSize(sizes, 1280, 960, 4.0 / 3);
+                    fallbackStreams = smaller == null || smaller.equals(size) ? null : new CameraStreams(smaller, null);
+                    continue;
+                }
                 if (!Integer.valueOf(CameraCharacteristics.LENS_FACING_BACK).equals(
                         info.get(CameraCharacteristics.LENS_FACING))) {
                     continue;
@@ -136,7 +166,8 @@ final class SweepCamera implements AutoCloseable {
                 fallbackStreams = smaller != null && smaller.equals(planar) ? null : smaller;
             }
             if (cameraId == null) {
-                fail("No supported rear camera was found.", false);
+                fail(headsetPoses == null ? "No supported rear camera was found."
+                        : "No calibrated passthrough camera was found. Check camera access and passthrough.", false);
                 return;
             }
             frameRate = selectFps(characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES));
@@ -144,17 +175,23 @@ final class SweepCamera implements AutoCloseable {
             sensorOrientation = mount == null ? 90 : mount;
             sensorTimestampIsRealtime = Integer.valueOf(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME)
                     .equals(characteristics.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE));
-            SensorManager sensors = context.getSystemService(SensorManager.class);
-            poses = new PoseHistory(sensors, sensorOrientation);
-            if (!poses.start()) {
-                fail("This phone has no usable rotation sensor.", false);
-                return;
+            if (headsetPoses == null) {
+                SensorManager sensors = context.getSystemService(SensorManager.class);
+                poses = new PoseHistory(sensors, sensorOrientation);
+                if (!poses.start()) {
+                    fail("This phone has no usable rotation sensor.", false);
+                    return;
+                }
+            } else {
+                Log.i("SweepCamera", "Opening headset camera " + cameraId + " at " + activeStreams.frame());
             }
             openingDevice = true;
             manager.openCamera(cameraId, deviceCallback, worker);
         } catch (CameraAccessException | RuntimeException error) {
             openingDevice = false;
-            fail("The rear camera could not be opened.", false);
+            Log.w("SweepCamera", "Could not open the sweep camera", error);
+            fail(headsetPoses == null ? "The rear camera could not be opened."
+                    : "The headset camera could not be opened.", false);
         }
     }
 
@@ -171,7 +208,7 @@ final class SweepCamera implements AutoCloseable {
         }
 
         @Override public void onDisconnected(CameraDevice camera) {
-            deviceLost(camera, "The rear camera disconnected.");
+            deviceLost(camera, "The camera disconnected.");
         }
 
         @Override public void onError(CameraDevice camera, int code) {
@@ -192,9 +229,12 @@ final class SweepCamera implements AutoCloseable {
                 viewSize = new Size((int) Math.round(imageSize.getWidth() * scale),
                         (int) Math.round(imageSize.getHeight() * scale));
             }
-            calibration = calibration(characteristics, imageSize, null, null);
-            texture.setDefaultBufferSize(viewSize.getWidth(), viewSize.getHeight());
-            preview = new Surface(texture);
+            calibration = headsetPoses == null ? calibration(characteristics, imageSize, null, null)
+                    : QuestCamera.calibration(characteristics, imageSize, null);
+            if (texture != null) {
+                texture.setDefaultBufferSize(viewSize.getWidth(), viewSize.getHeight());
+                preview = new Surface(texture);
+            }
             List<OutputConfiguration> outputs;
             if (useCameraTexture) {
                 cameraTexture = new CameraFrameSurface(preview, imageSize, viewSize, worker, this::frameAvailable);
@@ -210,15 +250,16 @@ final class SweepCamera implements AutoCloseable {
                 if (Build.VERSION.SDK_INT >= 33) {
                     image.setTimestampBase(OutputConfiguration.TIMESTAMP_BASE_SENSOR);
                 }
-                outputs = Arrays.asList(new OutputConfiguration(preview), image);
+                outputs = preview == null ? Collections.singletonList(image)
+                        : Arrays.asList(new OutputConfiguration(preview), image);
             }
             // The planar path sends Camera2 buffers directly to the TextureView.
-            listener.onPreview(viewSize, sensorOrientation, !useCameraTexture);
+            if (viewSize != null) listener.onPreview(viewSize, sensorOrientation, !useCameraTexture);
             var configuration = new SessionConfiguration(SessionConfiguration.SESSION_REGULAR,
                     outputs, worker::post, sessionCallback);
             List<CaptureRequest.Key<?>> sessionKeys = characteristics.getAvailableSessionKeys();
             if (frameRate != null && sessionKeys != null && sessionKeys.contains(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE)) {
-                var parameters = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD);
+                var parameters = device.createCaptureRequest(requestTemplate());
                 parameters.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, frameRate);
                 configuration.setSessionParameters(parameters.build());
             }
@@ -470,8 +511,10 @@ final class SweepCamera implements AutoCloseable {
         frameDeadlineMs = SystemClock.uptimeMillis() + FRAME_TIMEOUT_MS;
         long callbackNow = SystemClock.elapsedRealtimeNanos();
         long exposureTime = frameClock.exposureCenter(timestamp, sensorTimestampIsRealtime, callbackNow, System.nanoTime());
-        PoseTimeline.Pose pose = poses.at(exposureTime, callbackNow);
+        PoseTimeline.Pose pose = headsetPoses == null ? poses.at(exposureTime, callbackNow) : headsetPoses.at(exposureTime);
+        boolean firstHeadsetFrame = headsetPoses != null && !capture.hasFrames();
         SweepMotion.Update update = capture.add(image, pose);
+        if (firstHeadsetFrame && update.takeFrame()) Log.i("SweepCamera", "Recorded the first tracked headset camera frame");
         if (update.degrees() != lastShownDegrees || update.advice() != lastAdvice) {
             listener.onSweep(update);
             lastShownDegrees = update.degrees();
@@ -510,25 +553,32 @@ final class SweepCamera implements AutoCloseable {
                 previewIso = iso == null ? 0 : iso;
             }
             Float focal = result.get(CaptureResult.LENS_FOCAL_LENGTH);
-            if (capture == null && focal != null && focal > 0) {
-                calibration = calibration(characteristics, activeStreams.frame(), focal,
+            if (capture == null && headsetPoses != null) {
+                var updated = QuestCamera.calibration(characteristics, activeStreams.frame(),
                         result.get(CaptureResult.SCALER_CROP_REGION));
+                if (updated != null) calibration = updated;
+            } else if (capture == null && focal != null && focal > 0) {
+                calibration = calibration(characteristics, activeStreams.frame(), focal, result.get(CaptureResult.SCALER_CROP_REGION));
             }
         }
     };
 
+    private int requestTemplate() {
+        return headsetPoses == null ? CameraDevice.TEMPLATE_RECORD : CameraDevice.TEMPLATE_PREVIEW;
+    }
+
     private CaptureRequest repeat(boolean takingSweep, boolean exposureLock) throws CameraAccessException {
-        CaptureRequest.Builder request = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD);
+        CaptureRequest.Builder request = device.createCaptureRequest(requestTemplate());
         request.setTag(new Object());
         if (cameraTexture != null) {
             request.addTarget(cameraTexture.cameraSurface());
         } else {
-            request.addTarget(preview);
+            if (preview != null) request.addTarget(preview);
             request.addTarget(reader.getSurface());
         }
         if (frameRate != null) request.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, frameRate);
         float[] focalLengths = characteristics.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
-        if (focalLengths != null && focalLengths.length > 0) {
+        if (headsetPoses == null && focalLengths != null && focalLengths.length > 0) {
             request.set(CaptureRequest.LENS_FOCAL_LENGTH, focalLengths[0]);
         }
         int[] focusModes = characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES);

@@ -3,9 +3,11 @@
 #include <android/bitmap.h>
 #include <android/log.h>
 #include <jni.h>
+#include <time.h>
 
 #define XR_USE_PLATFORM_ANDROID
 #define XR_USE_GRAPHICS_API_OPENGL_ES
+#define XR_USE_TIMESPEC
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
 
@@ -102,10 +104,18 @@ struct Angles {
 
 class Viewer {
 public:
-    Viewer(JNIEnv* env, jobject activity) : env_(env), activity_(activity) {
+    Viewer(JNIEnv* env, jobject activity, bool capture = false) : env_(env), activity_(activity), capture_(capture) {
         jclass type = env->GetObjectClass(activity);
         closeRequested_ = env->GetMethodID(type, "isCloseRequested", "()Z");
         focusChanged_ = env->GetMethodID(type, "onXrFocusChanged", "(Z)V");
+        if (capture_) {
+            captureAction_ = env->GetMethodID(type, "onXrCaptureAction", "(Z)V");
+            headPose_ = env->GetMethodID(type, "onXrHeadPose", "(JFFFFFFF)V");
+            takeHud_ = env->GetMethodID(type, "takeCaptureHud", "()Landroid/graphics/Bitmap;");
+            jclass bitmap = env->FindClass("android/graphics/Bitmap");
+            recycleBitmap_ = env->GetMethodID(bitmap, "recycle", "()V");
+            env->DeleteLocalRef(bitmap);
+        }
         env->DeleteLocalRef(type);
     }
 
@@ -113,6 +123,9 @@ public:
         for (auto& layer : layers_) {
             if (layer.subImage.swapchain != XR_NULL_HANDLE) xrDestroySwapchain(layer.subImage.swapchain);
         }
+        if (hud_.subImage.swapchain != XR_NULL_HANDLE) xrDestroySwapchain(hud_.subImage.swapchain);
+        if (passthroughLayer_.layerHandle != XR_NULL_HANDLE) destroyPassthroughLayer_(passthroughLayer_.layerHandle);
+        if (passthrough_ != XR_NULL_HANDLE) destroyPassthrough_(passthrough_);
         if (viewSpace_ != XR_NULL_HANDLE) xrDestroySpace(viewSpace_);
         if (localSpace_ != XR_NULL_HANDLE) xrDestroySpace(localSpace_);
         if (session_ != XR_NULL_HANDLE) xrDestroySession(session_);
@@ -132,6 +145,36 @@ public:
                             layerCount_, angles.width);
     }
 
+    void initializeCapture() {
+        createInstance();
+        createSession();
+        createActions();
+        auto createPassthrough = function<PFN_xrCreatePassthroughFB>("xrCreatePassthroughFB");
+        auto createLayer = function<PFN_xrCreatePassthroughLayerFB>("xrCreatePassthroughLayerFB");
+        destroyPassthrough_ = function<PFN_xrDestroyPassthroughFB>("xrDestroyPassthroughFB");
+        destroyPassthroughLayer_ = function<PFN_xrDestroyPassthroughLayerFB>("xrDestroyPassthroughLayerFB");
+        toXrTime_ = function<PFN_xrConvertTimespecTimeToTimeKHR>("xrConvertTimespecTimeToTimeKHR");
+
+        XrPassthroughCreateInfoFB passthrough{XR_TYPE_PASSTHROUGH_CREATE_INFO_FB};
+        passthrough.flags = XR_PASSTHROUGH_IS_RUNNING_AT_CREATION_BIT_FB;
+        check(createPassthrough(session_, &passthrough, &passthrough_), "Start camera passthrough");
+        XrPassthroughLayerCreateInfoFB layer{XR_TYPE_PASSTHROUGH_LAYER_CREATE_INFO_FB};
+        layer.passthrough = passthrough_;
+        layer.flags = XR_PASSTHROUGH_IS_RUNNING_AT_CREATION_BIT_FB;
+        layer.purpose = XR_PASSTHROUGH_LAYER_PURPOSE_RECONSTRUCTION_FB;
+        check(createLayer(session_, &layer, &passthroughLayer_.layerHandle), "Create capture passthrough layer");
+        passthroughLayer_.flags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+
+        hud_.space = viewSpace_;
+        hud_.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+        hud_.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+        hud_.pose.orientation.w = 1;
+        hud_.pose.position = {0, -.30f, -1.65f};
+        hud_.size = {1.20f, .24f};
+        layerHeaders_[0] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&passthroughLayer_);
+        layerHeaders_[1] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&hud_);
+    }
+
     void run() {
         while (pollEvents()) {
             if (env_->CallBooleanMethod(activity_, closeRequested_) || exitRequested_) {
@@ -148,6 +191,12 @@ public:
     }
 
 private:
+    template<typename Function> Function function(const char* name) const {
+        PFN_xrVoidFunction address = nullptr;
+        check(xrGetInstanceProcAddr(instance_, name, &address), name);
+        return reinterpret_cast<Function>(address);
+    }
+
     void createInstance() {
         JavaVM* vm = nullptr;
         if (env_->GetJavaVM(&vm) != JNI_OK) throw std::runtime_error("Could not get the Android Java VM");
@@ -162,12 +211,18 @@ private:
         XrInstanceCreateInfoAndroidKHR android{XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR};
         android.applicationVM = vm;
         android.applicationActivity = activity_;
-        const char* extensions[] = {XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME, XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME,
-                                    XR_KHR_COMPOSITION_LAYER_EQUIRECT2_EXTENSION_NAME};
+        std::vector<const char*> extensions{XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME,
+                                            XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME};
+        if (capture_) {
+            extensions.push_back(XR_FB_PASSTHROUGH_EXTENSION_NAME);
+            extensions.push_back(XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME);
+        } else {
+            extensions.push_back(XR_KHR_COMPOSITION_LAYER_EQUIRECT2_EXTENSION_NAME);
+        }
         XrInstanceCreateInfo info{XR_TYPE_INSTANCE_CREATE_INFO};
         info.next = &android;
-        info.enabledExtensionCount = std::size(extensions);
-        info.enabledExtensionNames = extensions;
+        info.enabledExtensionCount = extensions.size();
+        info.enabledExtensionNames = extensions.data();
         std::strcpy(info.applicationInfo.applicationName, "Cardboard Camera");
         info.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
         check(xrCreateInstance(&info, &instance_), "Create OpenXR instance");
@@ -239,8 +294,14 @@ private:
         double scale = std::min({1.0, double(maxWidth_) / source.info.width, double(maxHeight_) / source.info.height});
         uint32_t width = std::max(1u, static_cast<uint32_t>(source.info.width * scale));
         uint32_t height = std::max(1u, static_cast<uint32_t>(source.info.height * scale));
+        configureTexture(layer.subImage, width, height, true);
+        uploadTexture(layer.subImage, source);
+        layerHeaders_[index] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&layer);
+    }
+
+    void configureTexture(XrSwapchainSubImage& texture, uint32_t width, uint32_t height, bool staticImage) {
         XrSwapchainCreateInfo create{XR_TYPE_SWAPCHAIN_CREATE_INFO};
-        create.createFlags = XR_SWAPCHAIN_CREATE_STATIC_IMAGE_BIT;
+        create.createFlags = staticImage ? XR_SWAPCHAIN_CREATE_STATIC_IMAGE_BIT : 0;
         create.usageFlags = XR_SWAPCHAIN_USAGE_SAMPLED_BIT | XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
         create.format = colorFormat_;
         create.sampleCount = 1;
@@ -249,10 +310,14 @@ private:
         create.faceCount = 1;
         create.arraySize = 1;
         create.mipCount = 1;
-        XrSwapchain& swapchain = layer.subImage.swapchain;
-        check(xrCreateSwapchain(session_, &create, &swapchain), "Create panorama swapchain");
-        layer.subImage.imageRect.extent = {static_cast<int32_t>(width), static_cast<int32_t>(height)};
+        check(xrCreateSwapchain(session_, &create, &texture.swapchain), "Create OpenXR swapchain");
+        texture.imageRect.extent = {static_cast<int32_t>(width), static_cast<int32_t>(height)};
+    }
 
+    void uploadTexture(const XrSwapchainSubImage& texture, const BitmapPixels& source) {
+        XrSwapchain swapchain = texture.swapchain;
+        uint32_t width = texture.imageRect.extent.width;
+        uint32_t height = texture.imageRect.extent.height;
         uint32_t count = 0;
         check(xrEnumerateSwapchainImages(swapchain, 0, &count, nullptr), "Count panorama textures");
         std::vector<XrSwapchainImageOpenGLESKHR> textures(count, {XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR});
@@ -286,7 +351,6 @@ private:
         XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
         check(xrReleaseSwapchainImage(swapchain, &release), "Release panorama texture");
         if (uploadError != GL_NO_ERROR) throw std::runtime_error("Could not upload panorama texture");
-        layerHeaders_[index] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&layer);
     }
 
     XrPath path(const char* name) const {
@@ -314,16 +378,28 @@ private:
         std::strcpy(action.actionName, "close_panorama");
         std::strcpy(action.localizedActionName, "Close panorama");
         check(xrCreateAction(actionSet_, &action, &closeAction_), "Create close panorama action");
-        action.actionType = XR_ACTION_TYPE_FLOAT_INPUT;
-        std::strcpy(action.actionName, "turn_panorama");
-        std::strcpy(action.localizedActionName, "Turn panorama");
-        check(xrCreateAction(actionSet_, &action, &turnAction_), "Create turn panorama action");
-        suggestBindings("/interaction_profiles/oculus/touch_controller", {
-            {closeAction_, path("/user/hand/left/input/y/click")},
-            {closeAction_, path("/user/hand/right/input/b/click")},
-            {turnAction_, path("/user/hand/left/input/thumbstick/x")},
-            {turnAction_, path("/user/hand/right/input/thumbstick/x")}
-        });
+        if (capture_) {
+            std::strcpy(action.actionName, "capture_panorama");
+            std::strcpy(action.localizedActionName, "Start or finish capture");
+            check(xrCreateAction(actionSet_, &action, &primaryAction_), "Create capture action");
+            suggestBindings("/interaction_profiles/oculus/touch_controller", {
+                {closeAction_, path("/user/hand/left/input/y/click")},
+                {closeAction_, path("/user/hand/right/input/b/click")},
+                {primaryAction_, path("/user/hand/left/input/x/click")},
+                {primaryAction_, path("/user/hand/right/input/a/click")}
+            });
+        } else {
+            action.actionType = XR_ACTION_TYPE_FLOAT_INPUT;
+            std::strcpy(action.actionName, "turn_panorama");
+            std::strcpy(action.localizedActionName, "Turn panorama");
+            check(xrCreateAction(actionSet_, &action, &turnAction_), "Create turn panorama action");
+            suggestBindings("/interaction_profiles/oculus/touch_controller", {
+                {closeAction_, path("/user/hand/left/input/y/click")},
+                {closeAction_, path("/user/hand/right/input/b/click")},
+                {turnAction_, path("/user/hand/left/input/thumbstick/x")},
+                {turnAction_, path("/user/hand/right/input/thumbstick/x")}
+            });
+        }
         suggestBindings("/interaction_profiles/khr/simple_controller", {
             {closeAction_, path("/user/hand/left/input/menu/click")},
             {closeAction_, path("/user/hand/right/input/menu/click")}
@@ -380,7 +456,18 @@ private:
         info.action = closeAction_;
         XrActionStateBoolean state{XR_TYPE_ACTION_STATE_BOOLEAN};
         check(xrGetActionStateBoolean(session_, &info, &state), "Read close panorama action");
-        if (state.isActive && state.changedSinceLastSync && state.currentState && !exitRequested_) requestExit();
+        if (state.isActive && state.changedSinceLastSync && state.currentState && !exitRequested_) {
+            if (capture_) env_->CallVoidMethod(activity_, captureAction_, JNI_TRUE);
+            else requestExit();
+        }
+        if (capture_) {
+            info.action = primaryAction_;
+            check(xrGetActionStateBoolean(session_, &info, &state), "Read capture action");
+            if (state.isActive && state.changedSinceLastSync && state.currentState && !exitRequested_) {
+                env_->CallVoidMethod(activity_, captureAction_, JNI_FALSE);
+            }
+            return 0.0f;
+        }
         info.action = turnAction_;
         XrActionStateFloat turn{XR_TYPE_ACTION_STATE_FLOAT};
         check(xrGetActionStateFloat(session_, &info, &turn), "Read turn panorama action");
@@ -425,7 +512,12 @@ private:
         XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO};
         end.displayTime = frame.predictedDisplayTime;
         end.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-        if (frame.shouldRender) {
+        if (frame.shouldRender && capture_) {
+            if (focused_) recordHeadPose();
+            updateHud();
+            end.layerCount = hud_.subImage.swapchain == XR_NULL_HANDLE ? 1 : 2;
+            end.layers = layerHeaders_.data();
+        } else if (frame.shouldRender) {
             if (!centered_) centerHeading(frame.predictedDisplayTime);
             if (centered_) {
                 turnPanorama(thumbstick, frame.predictedDisplayPeriod);
@@ -436,14 +528,55 @@ private:
         check(xrEndFrame(session_, &end), "Submit panorama frame");
         if (end.layerCount && !submitted_) {
             submitted_ = true;
-            __android_log_print(ANDROID_LOG_INFO, tag, "Submitted the first immersive panorama frame");
+            __android_log_print(ANDROID_LOG_INFO, tag, "%s", capture_ ? "Submitted the first headset capture frame"
+                                                                      : "Submitted the first immersive panorama frame");
         }
+    }
+
+    void recordHeadPose() {
+        timespec sampled{};
+        if (clock_gettime(CLOCK_MONOTONIC, &sampled) != 0) return;
+        XrTime time = 0;
+        check(toXrTime_(instance_, &sampled, &time), "Convert headset pose time");
+        XrSpaceLocation location{XR_TYPE_SPACE_LOCATION};
+        check(xrLocateSpace(viewSpace_, localSpace_, time, &location), "Read capture head pose");
+        constexpr auto valid = XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT | XR_SPACE_LOCATION_POSITION_TRACKED_BIT;
+        if ((location.locationFlags & valid) != valid) return;
+        const auto& q = location.pose.orientation;
+        const auto& p = location.pose.position;
+        jlong nanos = static_cast<jlong>(sampled.tv_sec) * 1000000000 + sampled.tv_nsec;
+        env_->CallVoidMethod(activity_, headPose_, nanos, q.x, q.y, q.z, q.w, p.x, p.y, p.z);
+    }
+
+    void updateHud() {
+        jobject bitmap = env_->CallObjectMethod(activity_, takeHud_);
+        if (bitmap == nullptr) return;
+        {
+            BitmapPixels source(env_, bitmap);
+            if (hud_.subImage.swapchain == XR_NULL_HANDLE) {
+                configureTexture(hud_.subImage, source.info.width, source.info.height, false);
+            }
+            uploadTexture(hud_.subImage, source);
+        }
+        env_->CallVoidMethod(bitmap, recycleBitmap_);
+        env_->DeleteLocalRef(bitmap);
     }
 
     JNIEnv* env_;
     jobject activity_;
     jmethodID closeRequested_ = nullptr;
     jmethodID focusChanged_ = nullptr;
+    const bool capture_;
+    jmethodID captureAction_ = nullptr;
+    jmethodID headPose_ = nullptr;
+    jmethodID takeHud_ = nullptr;
+    jmethodID recycleBitmap_ = nullptr;
+    PFN_xrConvertTimespecTimeToTimeKHR toXrTime_ = nullptr;
+    PFN_xrDestroyPassthroughFB destroyPassthrough_ = nullptr;
+    PFN_xrDestroyPassthroughLayerFB destroyPassthroughLayer_ = nullptr;
+    XrPassthroughFB passthrough_ = XR_NULL_HANDLE;
+    XrCompositionLayerPassthroughFB passthroughLayer_{XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_FB};
+    XrCompositionLayerQuad hud_{XR_TYPE_COMPOSITION_LAYER_QUAD};
     Graphics graphics_;
     XrInstance instance_ = XR_NULL_HANDLE;
     XrSession session_ = XR_NULL_HANDLE;
@@ -452,6 +585,7 @@ private:
     XrActionSet actionSet_ = XR_NULL_HANDLE;
     XrAction closeAction_ = XR_NULL_HANDLE;
     XrAction turnAction_ = XR_NULL_HANDLE;
+    XrAction primaryAction_ = XR_NULL_HANDLE;
     uint32_t maxWidth_ = 0;
     uint32_t maxHeight_ = 0;
     int64_t colorFormat_ = 0;
@@ -476,6 +610,20 @@ Java_org_ixxyxr_sweepcamera_OpenXrActivity_runOpenXr(JNIEnv* env, jobject activi
         Viewer viewer(env, activity);
         if (env->ExceptionCheck()) return JNI_FALSE;
         viewer.initialize(left, right, Angles{horizontal, upper, lower, centerFromHeading});
+        viewer.run();
+        return JNI_TRUE;
+    } catch (const std::exception& failure) {
+        __android_log_print(ANDROID_LOG_ERROR, tag, "%s", failure.what());
+        return JNI_FALSE;
+    }
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_org_ixxyxr_sweepcamera_OpenXrActivity_runOpenXrCapture(JNIEnv* env, jobject activity) {
+    try {
+        Viewer viewer(env, activity, true);
+        if (env->ExceptionCheck()) return JNI_FALSE;
+        viewer.initializeCapture();
         viewer.run();
         return JNI_TRUE;
     } catch (const std::exception& failure) {
