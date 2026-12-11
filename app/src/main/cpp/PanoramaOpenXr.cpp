@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -23,6 +24,7 @@
 namespace {
 
 constexpr char tag[] = "PanoramaOpenXR";
+constexpr float pi = 3.14159265358979323846f;
 
 void check(XrResult result, const char* operation) {
     if (XR_FAILED(result)) {
@@ -137,8 +139,7 @@ public:
                 if (!exitRequested_) requestExit();
             }
             if (running_) {
-                if (focused_) readActions();
-                drawFrame();
+                drawFrame(focused_ ? readActions() : 0.0f);
             } else {
                 std::this_thread::sleep_for(std::chrono::milliseconds(16));
             }
@@ -294,14 +295,13 @@ private:
         return value;
     }
 
-    void suggestCloseBindings(const char* profile, const char* left, const char* right) const {
-        XrActionSuggestedBinding bindings[] = {{closeAction_, path(left)}, {closeAction_, path(right)}};
+    void suggestBindings(const char* profile, std::initializer_list<XrActionSuggestedBinding> bindings) const {
         XrInteractionProfileSuggestedBinding suggestion{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
         suggestion.interactionProfile = path(profile);
-        suggestion.countSuggestedBindings = std::size(bindings);
-        suggestion.suggestedBindings = bindings;
+        suggestion.countSuggestedBindings = bindings.size();
+        suggestion.suggestedBindings = bindings.begin();
         XrResult result = xrSuggestInteractionProfileBindings(instance_, &suggestion);
-        if (result != XR_ERROR_PATH_UNSUPPORTED) check(result, "Bind the close panorama action");
+        if (result != XR_ERROR_PATH_UNSUPPORTED) check(result, "Bind panorama actions");
     }
 
     void createActions() {
@@ -314,10 +314,20 @@ private:
         std::strcpy(action.actionName, "close_panorama");
         std::strcpy(action.localizedActionName, "Close panorama");
         check(xrCreateAction(actionSet_, &action, &closeAction_), "Create close panorama action");
-        suggestCloseBindings("/interaction_profiles/oculus/touch_controller", "/user/hand/left/input/y/click",
-                             "/user/hand/right/input/b/click");
-        suggestCloseBindings("/interaction_profiles/khr/simple_controller", "/user/hand/left/input/menu/click",
-                             "/user/hand/right/input/menu/click");
+        action.actionType = XR_ACTION_TYPE_FLOAT_INPUT;
+        std::strcpy(action.actionName, "turn_panorama");
+        std::strcpy(action.localizedActionName, "Turn panorama");
+        check(xrCreateAction(actionSet_, &action, &turnAction_), "Create turn panorama action");
+        suggestBindings("/interaction_profiles/oculus/touch_controller", {
+            {closeAction_, path("/user/hand/left/input/y/click")},
+            {closeAction_, path("/user/hand/right/input/b/click")},
+            {turnAction_, path("/user/hand/left/input/thumbstick/x")},
+            {turnAction_, path("/user/hand/right/input/thumbstick/x")}
+        });
+        suggestBindings("/interaction_profiles/khr/simple_controller", {
+            {closeAction_, path("/user/hand/left/input/menu/click")},
+            {closeAction_, path("/user/hand/right/input/menu/click")}
+        });
         XrSessionActionSetsAttachInfo attach{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
         attach.countActionSets = 1;
         attach.actionSets = &actionSet_;
@@ -358,17 +368,23 @@ private:
         exitRequested_ = true;
     }
 
-    void readActions() {
+    float readActions() {
         XrActiveActionSet active{actionSet_, XR_NULL_PATH};
         XrActionsSyncInfo sync{XR_TYPE_ACTIONS_SYNC_INFO};
         sync.countActiveActionSets = 1;
         sync.activeActionSets = &active;
-        check(xrSyncActions(session_, &sync), "Update panorama actions");
+        XrResult result = xrSyncActions(session_, &sync);
+        if (result == XR_SESSION_NOT_FOCUSED) return 0.0f;
+        check(result, "Update panorama actions");
         XrActionStateGetInfo info{XR_TYPE_ACTION_STATE_GET_INFO};
         info.action = closeAction_;
         XrActionStateBoolean state{XR_TYPE_ACTION_STATE_BOOLEAN};
         check(xrGetActionStateBoolean(session_, &info, &state), "Read close panorama action");
         if (state.isActive && state.changedSinceLastSync && state.currentState && !exitRequested_) requestExit();
+        info.action = turnAction_;
+        XrActionStateFloat turn{XR_TYPE_ACTION_STATE_FLOAT};
+        check(xrGetActionStateFloat(session_, &info, &turn), "Read turn panorama action");
+        return turn.isActive ? turn.currentState : 0.0f;
     }
 
     void centerHeading(XrTime time) {
@@ -379,15 +395,28 @@ private:
         const auto& q = location.pose.orientation;
         float frontX = -2.0f * (q.x * q.z + q.w * q.y);
         float frontZ = 1.0f - 2.0f * (q.x * q.x + q.y * q.y);
-        float yaw = std::atan2(frontX, frontZ);
-        float halfAngle = -0.5f * (yaw + centerFromHeading_);
-        for (uint32_t i = 0; i < layerCount_; ++i) {
-            layers_[i].pose.orientation = {0.0f, std::sin(halfAngle), 0.0f, std::cos(halfAngle)};
-        }
+        panoramaHeading_ = -std::atan2(frontX, frontZ) - centerFromHeading_;
         centered_ = true;
     }
 
-    void drawFrame() {
+    void turnPanorama(float thumbstick, XrDuration displayPeriod) {
+        constexpr float deadZone = 0.2f;
+        constexpr float turnSpeed = pi / 2.0f;
+        float magnitude = std::abs(thumbstick);
+        if (magnitude > deadZone) {
+            float seconds = std::clamp(static_cast<float>(displayPeriod) * 1e-9f, 0.0f, 0.05f);
+            float amount = (magnitude - deadZone) / (1.0f - deadZone);
+            // Turning the view right moves the panorama to the left in the headset's local space.
+            panoramaHeading_ = std::remainder(panoramaHeading_ + std::copysign(amount, thumbstick) * turnSpeed * seconds,
+                                              2.0f * pi);
+        }
+        float halfAngle = 0.5f * panoramaHeading_;
+        for (uint32_t i = 0; i < layerCount_; ++i) {
+            layers_[i].pose.orientation = {0.0f, std::sin(halfAngle), 0.0f, std::cos(halfAngle)};
+        }
+    }
+
+    void drawFrame(float thumbstick) {
         XrFrameWaitInfo wait{XR_TYPE_FRAME_WAIT_INFO};
         XrFrameState frame{XR_TYPE_FRAME_STATE};
         check(xrWaitFrame(session_, &wait, &frame), "Wait for OpenXR frame");
@@ -399,6 +428,7 @@ private:
         if (frame.shouldRender) {
             if (!centered_) centerHeading(frame.predictedDisplayTime);
             if (centered_) {
+                turnPanorama(thumbstick, frame.predictedDisplayPeriod);
                 end.layerCount = layerCount_;
                 end.layers = layerHeaders_.data();
             }
@@ -421,6 +451,7 @@ private:
     XrSpace viewSpace_ = XR_NULL_HANDLE;
     XrActionSet actionSet_ = XR_NULL_HANDLE;
     XrAction closeAction_ = XR_NULL_HANDLE;
+    XrAction turnAction_ = XR_NULL_HANDLE;
     uint32_t maxWidth_ = 0;
     uint32_t maxHeight_ = 0;
     int64_t colorFormat_ = 0;
@@ -428,6 +459,7 @@ private:
     std::array<const XrCompositionLayerBaseHeader*, 2> layerHeaders_{};
     uint32_t layerCount_ = 0;
     float centerFromHeading_ = 0;
+    float panoramaHeading_ = 0;
     bool running_ = false;
     bool focused_ = false;
     bool centered_ = false;

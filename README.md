@@ -1,6 +1,6 @@
 # Cardboard Camera Updated
 
-An unofficial Android app that captures stereoscopic panoramas with optional sound in the Cardboard Camera `.vr.jpg` format. On phones, panoramas open in a handheld gyro viewer with flat and stereo Cardboard modes. On compatible OpenXR headsets, the gallery opens as an Android panel and tapping a panorama enters the immersive viewer. Press B or Y on Quest controllers to return to the gallery.
+An unofficial Android app that captures stereoscopic panoramas with optional sound in the Cardboard Camera `.vr.jpg` format. On phones, panoramas open in a handheld gyro viewer with flat and stereo Cardboard modes. On compatible OpenXR headsets, the gallery opens as an Android panel and tapping a panorama enters the immersive viewer. On Quest, move either thumbstick left or right to turn, and press B or Y to return to the gallery.
 
 ## Build a debug APK
 
