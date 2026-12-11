@@ -19,6 +19,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public final class PanoramaActivity extends Activity {
+    static final String FROM_PHOTO_PICKER = "fromPhotoPicker";
+
     private final ExecutorService loader = Executors.newSingleThreadExecutor();
 
     @Override protected void onCreate(Bundle state) {
@@ -40,6 +42,7 @@ public final class PanoramaActivity extends Activity {
         Button more = control("⋮");
         more.setContentDescription("Photo options");
         more.setEnabled(false);
+        if (getIntent().getBooleanExtra(FROM_PHOTO_PICKER, false)) more.setVisibility(View.GONE);
         controls.addView(more);
         root.addView(controls, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP));
         root.setOnApplyWindowInsetsListener((view, insets) -> {
@@ -65,20 +68,20 @@ public final class PanoramaActivity extends Activity {
             return;
         }
         cardboard.setOnClickListener(v -> startActivity(new Intent(this, CardboardActivity.class)
-                .setData(photo).putExtra(CardboardActivity.HEADING, preview.heading())));
+                .setData(photo).addFlags(getIntent().getFlags() & Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                .putExtra(CardboardActivity.HEADING, preview.heading())));
         more.setOnClickListener(v -> showPhotoOptions(more, photo));
         loader.execute(() -> {
             try {
-                PanoramaPhoto metadata = PanoramaPhoto.read(PanoramaPhoto.open(this, photo));
-                var image = PanoramaPhoto.decode(PanoramaPhoto.open(this, photo), metadata);
+                PanoramaPhoto.Media media = PanoramaPhoto.load(this, photo, PanoramaPhoto.ViewMode.FLAT);
                 runOnUiThread(() -> {
-                    if (isDestroyed()) {
-                        image.recycle();
+                    if (isFinishing() || isDestroyed()) {
+                        media.left().recycle();
                         return;
                     }
-                    preview.show(image, metadata);
-                    status.setVisibility(View.GONE);
+                    preview.show(media.left(), media.geometry());
                     cardboard.setEnabled(CardboardActivity.isSupported());
+                    status.setVisibility(View.GONE);
                     more.setEnabled(true);
                 });
             } catch (IOException | SecurityException failure) {

@@ -1,7 +1,10 @@
 package org.ixxyxr.sweepcamera;
 
+import android.app.Activity;
+import android.content.Intent;
 import android.graphics.Bitmap;
 import android.media.AudioAttributes;
+import android.media.AudioManager;
 import android.media.MediaPlayer;
 import android.net.Uri;
 import android.opengl.GLES20;
@@ -10,6 +13,13 @@ import android.opengl.Matrix;
 import android.os.Build;
 import android.os.Bundle;
 import android.util.Size;
+import android.view.Gravity;
+import android.view.View;
+import android.view.WindowInsets;
+import android.widget.Button;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.TextView;
 import android.widget.Toast;
 
 import com.google.vr.sdk.base.Eye;
@@ -33,10 +43,13 @@ import javax.microedition.khronos.egl.EGLConfig;
 
 public final class CardboardActivity extends GvrActivity {
     static final String HEADING = "heading";
+    static final String HANDHELD = "handheld";
 
     private final ExecutorService loader = Executors.newSingleThreadExecutor();
     private final CardboardPicker picker = new CardboardPicker();
-    private final StereoRenderer renderer = new StereoRenderer(picker);
+    private StereoRenderer renderer;
+    private TextView opening;
+    private boolean handheld;
     private List<Uri> library = List.of();
     private CardboardPicker.Page thumbnails;
     private int page;
@@ -63,15 +76,37 @@ public final class CardboardActivity extends GvrActivity {
             return;
         }
 
+        handheld = getIntent().getBooleanExtra(HANDHELD, false);
+        setVolumeControlStream(AudioManager.STREAM_MUSIC);
         GvrView view;
         try {
             view = new GvrView(this);
         } catch (LinkageError | RuntimeException unavailable) {
-            Toast.makeText(this, "Cardboard mode could not start.", Toast.LENGTH_SHORT).show();
-            finish();
+            if (handheld) {
+                switchViewer(PanoramaActivity.class, uri);
+            } else {
+                Toast.makeText(this, "Cardboard mode could not start.", Toast.LENGTH_SHORT).show();
+                finish();
+            }
             return;
         }
+        renderer = new StereoRenderer(picker, handheld);
         view.setEGLConfigChooser(8, 8, 8, 8, 16, 8);
+        if (handheld) {
+            view.setStereoModeEnabled(false);
+            view.setTransitionViewEnabled(false);
+            view.setRenderer(renderer);
+            setHandheldContent(view, uri);
+            setGvrView(view, false);
+            transitionDone = true;
+        } else {
+            configureStereoView(view);
+            loadLibrary(uri);
+        }
+        openPhoto(uri, getIntent().getFloatExtra(HEADING, Float.NaN), true);
+    }
+
+    private void configureStereoView(GvrView view) {
         view.setTransitionViewEnabled(true);
         if (view.setAsyncReprojectionEnabled(true)) getWindow().setSustainedPerformanceMode(true);
         view.setOnCloseButtonListener(this::finish);
@@ -82,7 +117,59 @@ public final class CardboardActivity extends GvrActivity {
         });
         view.setRenderer(renderer);
         setContentView(view);
+    }
 
+    private void setHandheldContent(GvrView view, Uri uri) {
+        FrameLayout root = new FrameLayout(this);
+        root.addView(view, new FrameLayout.LayoutParams(-1, -1));
+        View viewerSurface = new View(this);
+        viewerSurface.setContentDescription("Toggle viewer controls");
+        root.addView(viewerSurface, new FrameLayout.LayoutParams(-1, -1));
+
+        LinearLayout controls = new LinearLayout(this);
+        controls.setGravity(Gravity.CENTER_VERTICAL);
+        controls.setBackgroundColor(0x80000000);
+        controls.addView(viewerButton("Library", this::finish));
+        controls.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
+        controls.addView(viewerButton("Flat view", () -> switchViewer(PanoramaActivity.class, uri)));
+        controls.addView(viewerButton("Cardboard", () -> switchViewer(CardboardActivity.class, uri)));
+        root.addView(controls, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP));
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
+            if (Build.VERSION.SDK_INT >= 30) {
+                var safe = insets.getInsets(WindowInsets.Type.displayCutout() | WindowInsets.Type.systemBars());
+                controls.setPadding(safe.left, safe.top, safe.right, 0);
+            }
+            return insets;
+        });
+
+        opening = new TextView(this);
+        opening.setText("Opening panorama…");
+        opening.setTextColor(0xffffffff);
+        opening.setTextSize(16);
+        opening.setGravity(Gravity.CENTER);
+        root.addView(opening, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER));
+        viewerSurface.setOnClickListener(v -> controls.setVisibility(
+                controls.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE));
+        setContentView(root);
+    }
+
+    private Button viewerButton(String label, Runnable action) {
+        Button button = new Button(this);
+        button.setAllCaps(false);
+        button.setText(label);
+        button.setOnClickListener(v -> action.run());
+        return button;
+    }
+
+    private void switchViewer(Class<? extends Activity> viewer, Uri uri) {
+        startActivity(new Intent(this, viewer).setData(uri)
+                .addFlags(getIntent().getFlags() & Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                .putExtra(PanoramaActivity.FROM_PHOTO_PICKER,
+                        getIntent().getBooleanExtra(PanoramaActivity.FROM_PHOTO_PICKER, false)));
+        finish();
+    }
+
+    private void loadLibrary(Uri uri) {
         loader.execute(() -> {
             try {
                 List<Uri> entries = new ArrayList<>();
@@ -97,11 +184,10 @@ public final class CardboardActivity extends GvrActivity {
                 runOnUiThread(() -> library = List.of(uri));
             }
         });
-        openPhoto(uri, getIntent().getFloatExtra(HEADING, Float.NaN), true);
     }
 
     @Override public void onCardboardTrigger() {
-        if (loading || !transitionDone || renderer.photo == null || library.isEmpty()) return;
+        if (handheld || loading || !transitionDone || renderer.photo == null || library.isEmpty()) return;
         if (!browsing) {
             browsing = true;
             pickerHeading = renderer.viewHeading;
@@ -156,8 +242,9 @@ public final class CardboardActivity extends GvrActivity {
         loading = true;
         loader.execute(() -> {
             try {
-                PanoramaPhoto geometry = PanoramaPhoto.read(PanoramaPhoto.open(this, uri));
-                PanoramaPhoto.Media media = geometry.loadMedia(this, uri);
+                var mode = handheld ? PanoramaPhoto.ViewMode.HANDHELD : PanoramaPhoto.ViewMode.STEREO;
+                PanoramaPhoto.Media media = PanoramaPhoto.load(this, uri, mode);
+                PanoramaPhoto geometry = media.geometry();
                 float offset = initial && !Float.isNaN(heading) ? heading
                         : geometry.heading() + (initial ? 0 : heading);
                 runOnUiThread(() -> {
@@ -167,6 +254,7 @@ public final class CardboardActivity extends GvrActivity {
                         return;
                     }
                     renderer.photo = new StereoRenderer.Photo(geometry, media.left(), media.right(), offset);
+                    if (opening != null) opening.setVisibility(View.GONE);
                     openAudio(media.audio());
                     loading = false;
                 });
@@ -197,6 +285,7 @@ public final class CardboardActivity extends GvrActivity {
     @Override protected void onDestroy() {
         loader.shutdownNow();
         if (audio != null) audio.release();
+        audio = null;
         super.onDestroy();
     }
 
@@ -287,8 +376,10 @@ public final class CardboardActivity extends GvrActivity {
         private final float[] view = new float[16];
         private final float[] clipFromModel = new float[16];
         private final float[] modelFromClip = new float[16];
+        private final float[] handheldProjection = new float[16];
         private final int[] textures = new int[2];
         private final CardboardPicker picker;
+        private final boolean handheld;
         private volatile Photo photo;
         private volatile float viewHeading;
         private Photo uploaded;
@@ -300,14 +391,24 @@ public final class CardboardActivity extends GvrActivity {
         private int heading;
         private int browsing;
 
-        StereoRenderer(CardboardPicker picker) {
+        StereoRenderer(CardboardPicker picker, boolean handheld) {
             this.picker = picker;
+            this.handheld = handheld;
             quad.put(new float[]{-1, -1, 1, -1, -1, 1, 1, 1}).flip();
         }
 
         @Override public void onNewFrame(HeadTransform head) {
             head.getEulerAngles(angles, 0);
             float yaw = (float) Math.toDegrees(angles[1]);
+            if (handheld) {
+                head.getHeadView(headView, 0);
+                if (photo != null && !haveHeading) {
+                    // Recenter around gravity so the opening pose cannot tilt the panorama's horizon.
+                    headingOffset = yaw;
+                    haveHeading = true;
+                }
+                return;
+            }
             if (!haveHeading && (angles[0] != 0 || angles[1] != 0 || angles[2] != 0)) {
                 headingOffset = yaw;
                 haveHeading = true;
@@ -324,7 +425,7 @@ public final class CardboardActivity extends GvrActivity {
             GLES20.glClearColor(0, 0, 0, 1);
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
             Photo current = photo;
-            if (current == null || program == 0) return;
+            if (current == null || program == 0 || (handheld && !haveHeading)) return;
             GLES20.glUseProgram(program);
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
             if (uploaded != current) {
@@ -337,11 +438,18 @@ public final class CardboardActivity extends GvrActivity {
                     geometry.top() / (float) geometry.fullHeight(), geometry.width() / (float) geometry.fullWidth(),
                     geometry.height() / (float) geometry.fullHeight());
             GLES20.glUniform1f(heading, current.heading() / 360);
-            boolean showPicker = picker.visible();
+            boolean showPicker = !handheld && picker.visible();
             GLES20.glUniform1f(browsing, showPicker ? 1 : 0);
             float[] eyeView = eye.getEyeView();
-            float[] projection = eye.getPerspective(.0625f, 16);
-            System.arraycopy(eyeView, 0, view, 0, 16);
+            float[] projection;
+            if (handheld) {
+                projection = handheldProjection;
+                setHandheldProjection(eye.getViewport(), geometry);
+                System.arraycopy(headView, 0, view, 0, 16);
+            } else {
+                projection = eye.getPerspective(.0625f, 16);
+                System.arraycopy(eyeView, 0, view, 0, 16);
+            }
             Matrix.rotateM(view, 0, headingOffset, 0, 1, 0);
             // The original TileShader drops translation for spherical photo tiles.
             view[12] = view[13] = view[14] = 0;
@@ -361,6 +469,15 @@ public final class CardboardActivity extends GvrActivity {
             }
         }
 
+        private void setHandheldProjection(Viewport viewport, PanoramaPhoto geometry) {
+            float aspect = Math.max(1, viewport.width) / (float) Math.max(1, viewport.height);
+            double horizontal = Math.min(75, 342.0 * geometry.width() / geometry.fullWidth());
+            double vertical = Math.toDegrees(2 * Math.atan(Math.tan(Math.toRadians(horizontal / 2)) / aspect));
+            float cropVerticalField = 162f * geometry.height() / geometry.fullHeight();
+            Matrix.perspectiveM(handheldProjection, 0, (float) Math.min(vertical, cropVerticalField),
+                    aspect, .0625f, 16);
+        }
+
         @Override public void onSurfaceCreated(EGLConfig config) {
             uploaded = null;
             program = linkProgram(VERTEX, FRAGMENT, "position");
@@ -371,7 +488,7 @@ public final class CardboardActivity extends GvrActivity {
             browsing = GLES20.glGetUniformLocation(program, "browsing");
             GLES20.glUniform1i(GLES20.glGetUniformLocation(program, "photo"), 0);
             GLES20.glGenTextures(textures.length, textures, 0);
-            picker.create();
+            if (!handheld) picker.create();
         }
 
         @Override public void onSurfaceChanged(int width, int height) {}
@@ -380,7 +497,7 @@ public final class CardboardActivity extends GvrActivity {
         @Override public void onRendererShutdown() {
             GLES20.glDeleteTextures(textures.length, textures, 0);
             GLES20.glDeleteProgram(program);
-            picker.release();
+            if (!handheld) picker.release();
             program = 0;
         }
     }

@@ -3,6 +3,8 @@ package org.ixxyxr.sweepcamera;
 import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.ImageDecoder;
+import android.media.ExifInterface;
 import android.net.Uri;
 import android.util.Base64;
 import android.util.Xml;
@@ -22,13 +24,16 @@ record PanoramaPhoto(int fullWidth, int fullHeight, int left, int top, int width
                      int heading, String extendedId) {
     private static final byte[] XMP = ascii("http://ns.adobe.com/xap/1.0/\0");
     private static final byte[] EXTENDED = ascii("http://ns.adobe.com/xmp/extension/\0");
+    private static final byte[] NOTHING_PANORAMA = ascii("NTDebugStart,MODE:PANONTDebugEnd");
     private static final String GPANO = "http://ns.google.com/photos/1.0/panorama/";
     private static final String IMAGE = "http://ns.google.com/photos/1.0/image/";
     private static final String AUDIO = "http://ns.google.com/photos/1.0/audio/";
     private static final String NOTE = "http://ns.adobe.com/xmp/note/";
     private static final int MAX_XMP_BYTES = 64 * 1024 * 1024;
 
-    record Media(Bitmap left, Bitmap right, byte[] audio) {}
+    enum ViewMode { FLAT, HANDHELD, STEREO }
+
+    record Media(PanoramaPhoto geometry, Bitmap left, Bitmap right, byte[] audio) {}
 
     static InputStream open(Context context, Uri photo) throws IOException {
         InputStream source = context.getContentResolver().openInputStream(photo);
@@ -63,13 +68,57 @@ record PanoramaPhoto(int fullWidth, int fullHeight, int left, int top, int width
         throw new IOException("This photo has no panorama geometry.");
     }
 
-    Media loadMedia(Context context, Uri uri) throws IOException {
-        try (InputStream source = open(context, uri)) {
-            return loadMedia(source, decode(open(context, uri), this));
+    static Media load(Context context, Uri photo, ViewMode mode) throws IOException {
+        PanoramaPhoto geometry;
+        try {
+            geometry = read(open(context, photo));
+        } catch (IOException invalid) {
+            if (!isNothingSweep(context, photo)) throw invalid;
+            Bitmap image = decodeCameraSweep(context, photo);
+            return new Media(estimateSweepGeometry(image.getWidth(), image.getHeight()), image, image, null);
+        }
+        if (mode == ViewMode.FLAT) {
+            Bitmap image = decode(open(context, photo), geometry);
+            return new Media(geometry, image, image, null);
+        }
+        return geometry.loadMedia(context, photo, mode == ViewMode.STEREO);
+    }
+
+    static boolean isNothingSweep(Context context, Uri photo) throws IOException {
+        try (var input = open(context, photo)) {
+            var exif = new ExifInterface(input);
+            if (!"Nothing".equalsIgnoreCase(exif.getAttribute(ExifInterface.TAG_MAKE))) return false;
+            byte[] note = exif.getAttributeBytes(ExifInterface.TAG_MAKER_NOTE);
+            return note != null && startsWith(note, NOTHING_PANORAMA);
         }
     }
 
-    Media loadMedia(InputStream source, Bitmap leftImage) throws IOException {
+    private static Bitmap decodeCameraSweep(Context context, Uri photo) throws IOException {
+        return ImageDecoder.decodeBitmap(ImageDecoder.createSource(context.getContentResolver(), photo),
+                (decoder, header, source) -> {
+                    decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
+                    var size = header.getSize();
+                    int sampleSize = 1;
+                    while (Math.max(size.getWidth(), size.getHeight()) / sampleSize > 8192) sampleSize *= 2;
+                    decoder.setTargetSampleSize(sampleSize);
+                });
+    }
+
+    private static PanoramaPhoto estimateSweepGeometry(int width, int height) {
+        // Assume the short side spans 30 degrees and center the image on the equator.
+        int fullHeight = Math.max(6 * Math.min(width, height), Math.max(height + 2, width / 2 + 1));
+        int fullWidth = 2 * fullHeight;
+        return new PanoramaPhoto(fullWidth, fullHeight, (fullWidth - width) / 2, (fullHeight - height) / 2,
+                width, height, 180, null);
+    }
+
+    private Media loadMedia(Context context, Uri uri, boolean stereo) throws IOException {
+        try (InputStream source = open(context, uri)) {
+            return loadMedia(source, decode(open(context, uri), this), stereo);
+        }
+    }
+
+    private Media loadMedia(InputStream source, Bitmap leftImage, boolean stereo) throws IOException {
         try (var input = jpeg(source)) {
             byte[] extended = null;
             BitSet received = new BitSet();
@@ -85,7 +134,7 @@ record PanoramaPhoto(int fullWidth, int fullHeight, int left, int top, int width
                 byte[] segment = new byte[length];
                 input.readFully(segment);
                 if (startsWith(segment, XMP)) {
-                    byte[][] payloads = payloads(segment, XMP.length);
+                    byte[][] payloads = payloads(segment, XMP.length, stereo);
                     if (payloads[0] != null) rightImage = payloads[0];
                     if (payloads[1] != null) audio = payloads[1];
                 } else if (id != null && startsWith(segment, EXTENDED)) {
@@ -105,13 +154,13 @@ record PanoramaPhoto(int fullWidth, int fullHeight, int left, int top, int width
                 }
             }
             if (extended != null && received.nextClearBit(0) == extended.length) {
-                byte[][] payloads = payloads(extended, 0);
+                byte[][] payloads = payloads(extended, 0, stereo);
                 if (payloads[0] != null) rightImage = payloads[0];
                 if (payloads[1] != null) audio = payloads[1];
             }
             Bitmap right = rightImage == null ? null
                     : BitmapFactory.decodeByteArray(rightImage, 0, rightImage.length, options(this));
-            return new Media(leftImage, right != null ? right : leftImage, audio);
+            return new Media(this, leftImage, right != null ? right : leftImage, audio);
         } catch (IOException | RuntimeException failure) {
             leftImage.recycle();
             throw failure;
@@ -182,18 +231,18 @@ record PanoramaPhoto(int fullWidth, int fullHeight, int left, int top, int width
         }
     }
 
-    private static byte[][] payloads(byte[] segment, int offset) throws IOException {
+    private static byte[][] payloads(byte[] segment, int offset, boolean stereo) throws IOException {
         byte[][] result = new byte[2][];
         try {
             XmlPullParser xml = parser(segment, offset);
             for (int event = xml.next(); event != XmlPullParser.END_DOCUMENT; event = xml.next()) {
                 if (event != XmlPullParser.START_TAG) continue;
-                String image = xml.getAttributeValue(IMAGE, "Data");
+                String image = stereo ? xml.getAttributeValue(IMAGE, "Data") : null;
                 String audio = xml.getAttributeValue(AUDIO, "Data");
                 if (image != null) result[0] = Base64.decode(image, Base64.DEFAULT);
                 if (audio != null) result[1] = Base64.decode(audio, Base64.DEFAULT);
                 if ("Data".equals(xml.getName())) {
-                    if (IMAGE.equals(xml.getNamespace())) result[0] = Base64.decode(xml.nextText(), Base64.DEFAULT);
+                    if (stereo && IMAGE.equals(xml.getNamespace())) result[0] = Base64.decode(xml.nextText(), Base64.DEFAULT);
                     else if (AUDIO.equals(xml.getNamespace())) result[1] = Base64.decode(xml.nextText(), Base64.DEFAULT);
                 }
             }
