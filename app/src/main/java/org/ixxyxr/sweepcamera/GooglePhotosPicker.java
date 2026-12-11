@@ -11,6 +11,7 @@ import android.util.Log;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.URI;
 import java.net.URL;
@@ -33,13 +34,19 @@ import javax.net.ssl.HttpsURLConnection;
 
 final class GooglePhotosPicker {
     static final String TAG = "GooglePhotosPicker";
-    private static final String PAGE = "https://andybak.github.io/cardboard-camera-updated/google-photos/?v=2";
+    private static final String PAGE = "https://andybak.github.io/cardboard-camera-updated/google-photos/?v=3";
+    private static final String API = "https://photospicker.googleapis.com/v1";
     private static final int URL_SAFE = Base64.URL_SAFE | Base64.NO_PADDING | Base64.NO_WRAP;
     private static final long REQUEST_AGE = 20 * 60 * 1000;
     private static final long MAX_PHOTO_BYTES = 128L * 1024 * 1024;
 
     private record SignIn(String state, KeyPair keys, long expires) {}
+    record Authorization(String token, long expires) {}
+    record Session(String id, Uri picker, JSONObject polling, Authorization authorization) {}
+    static final class AuthorizationExpired extends IOException {}
+
     private static SignIn pending;
+    private static volatile Authorization authorization;
 
     static boolean hasAndroidCloudPicker(Context context) {
         PackageManager packages = context.getPackageManager();
@@ -62,14 +69,20 @@ final class GooglePhotosPicker {
             pending = new SignIn(state, keys, SystemClock.elapsedRealtime() + REQUEST_AGE);
         }
         String publicKey = Base64.encodeToString(keys.getPublic().getEncoded(), URL_SAFE);
-        return Uri.parse(PAGE).buildUpon().encodedFragment("state=" + state + "&publicKey=" + publicKey).build();
+        return Uri.parse(PAGE).buildUpon()
+                .encodedFragment("mode=authorize&state=" + state + "&publicKey=" + publicKey).build();
     }
 
     static boolean isReturn(Uri uri) {
         return uri != null && "cardboard-camera".equals(uri.getScheme()) && "google-photos".equals(uri.getAuthority());
     }
 
-    static Uri finish(Context context, Uri response) throws GeneralSecurityException, IOException, JSONException {
+    static Authorization currentAuthorization() {
+        Authorization current = authorization;
+        return current != null && SystemClock.elapsedRealtime() < current.expires() ? current : null;
+    }
+
+    static Authorization authorize(Uri response) throws GeneralSecurityException, IOException, JSONException {
         String state = field(response, "state", 64);
         SignIn signIn;
         synchronized (GooglePhotosPicker.class) {
@@ -91,14 +104,19 @@ final class GooglePhotosPicker {
         Cipher decrypt = Cipher.getInstance("AES/GCM/NoPadding");
         decrypt.init(Cipher.DECRYPT_MODE, new SecretKeySpec(secret, "AES"), new GCMParameterSpec(128, iv));
         decrypt.updateAAD(state.getBytes(StandardCharsets.US_ASCII));
-        var selected = new JSONObject(new String(decrypt.doFinal(Base64.decode(field(response, "data", 8192), URL_SAFE)),
+        var credentials = new JSONObject(new String(decrypt.doFinal(Base64.decode(field(response, "data", 8192), URL_SAFE)),
                 StandardCharsets.UTF_8));
+        String token = credentials.getString("token");
+        long lifetime = Math.min(3600, credentials.getLong("expiresIn"));
+        if (lifetime <= 30 || !token.matches("[A-Za-z0-9._~+/=-]{1,4096}")) {
+            throw new IOException("Invalid Google Photos authorization.");
+        }
         synchronized (GooglePhotosPicker.class) {
             if (pending != signIn) throw new IOException("Google Photos selection has already been used.");
             pending = null;
+            authorization = new Authorization(token, SystemClock.elapsedRealtime() + (lifetime - 30) * 1000);
+            return authorization;
         }
-        Log.d(TAG, "Received picker selection");
-        return download(context, selected);
     }
 
     private static String field(Uri response, String name, int limit) throws IOException {
@@ -107,15 +125,88 @@ final class GooglePhotosPicker {
         return value;
     }
 
-    private static Uri download(Context context, JSONObject selected) throws IOException, JSONException {
-        String token = selected.getString("token");
-        String session = selected.getString("session");
-        URL source = mediaDownloadUrl(selected.getString("baseUrl"));
-        if (!session.matches("[A-Za-z0-9_-]{1,256}") || !token.matches("[A-Za-z0-9._~+/=-]{1,4096}")) {
-            Log.w(TAG, "Rejected Google Photos session or token format");
-            throw new IOException("Invalid Google Photos download.");
+    static Session createSession(Authorization credentials) throws IOException, JSONException {
+        JSONObject config = new JSONObject().put("pickingConfig", new JSONObject().put("maxItemCount", "1"));
+        JSONObject created = request("/sessions", credentials, config);
+        String id = created.getString("id");
+        if (id.isEmpty() || id.length() > 256 || id.equals(".") || id.equals("..")) {
+            throw new IOException("Invalid Google Photos session.");
         }
+        URI picker = URI.create(created.getString("pickerUri"));
+        if (!"https".equals(picker.getScheme()) || !"photos.google.com".equals(picker.getRawAuthority())
+                || picker.getRawFragment() != null) throw new IOException("Invalid Google Photos picker address.");
+        Uri uri = Uri.parse(picker.toString()).buildUpon().appendPath("autoclose").build();
+        Log.d(TAG, "Created Google Photos picking session");
+        return new Session(id, uri, created.optJSONObject("pollingConfig"), credentials);
+    }
 
+    static Uri awaitSelection(Context context, Session session) throws IOException, JSONException, InterruptedException {
+        JSONObject config = session.polling();
+        long stop = SystemClock.elapsedRealtime() + duration(config, "timeoutIn", 600_000);
+        String id = Uri.encode(session.id());
+        while (true) {
+            long delay = Math.max(1000, duration(config, "pollInterval", 3000));
+            if (SystemClock.elapsedRealtime() + delay > stop) throw new IOException("Google Photos picker timed out.");
+            Thread.sleep(delay);
+            JSONObject current = request("/sessions/" + id, session.authorization(), null);
+            if (current.optBoolean("mediaItemsSet")) break;
+            config = current.optJSONObject("pollingConfig");
+            stop = Math.min(stop, SystemClock.elapsedRealtime() + duration(config, "timeoutIn", 600_000));
+        }
+        if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+        var items = request("/mediaItems?sessionId=" + id, session.authorization(), null).optJSONArray("mediaItems");
+        JSONObject item = items == null ? null : items.optJSONObject(0);
+        JSONObject media = item == null ? null : item.optJSONObject("mediaFile");
+        if (media == null || !"image/jpeg".equals(media.optString("mimeType"))) {
+            throw new IOException("Choose a JPEG panorama in Google Photos.");
+        }
+        Log.d(TAG, "Google Photos confirmed selection");
+        return download(context, session.authorization().token(), media.getString("baseUrl"));
+    }
+
+    private static long duration(JSONObject config, String field, long fallback) {
+        String value = config == null ? "" : config.optString(field);
+        if (!value.matches("[0-9]+(\\.[0-9]+)?s")) return fallback;
+        return (long) Math.min(900_000, 1000 * Double.parseDouble(value.substring(0, value.length() - 1)));
+    }
+
+    private static JSONObject request(String path, Authorization credentials, JSONObject body) throws IOException, JSONException {
+        var connection = connect(new URL(API + path), credentials.token());
+        try {
+            if (body != null) {
+                connection.setRequestMethod("POST");
+                connection.setRequestProperty("Content-Type", "application/json");
+                connection.setDoOutput(true);
+                try (var output = connection.getOutputStream()) {
+                    output.write(body.toString().getBytes(StandardCharsets.UTF_8));
+                }
+            }
+            int code = connection.getResponseCode();
+            if (code == 401) {
+                synchronized (GooglePhotosPicker.class) {
+                    if (authorization == credentials) authorization = null;
+                }
+                throw new AuthorizationExpired();
+            }
+            if (code != 200) {
+                Log.w(TAG, "Google Photos Picker API returned HTTP " + code);
+                throw new IOException("Google Photos picker request failed.");
+            }
+            try (var input = connection.getInputStream(); var result = new ByteArrayOutputStream()) {
+                byte[] buffer = new byte[4096];
+                for (int length; (length = input.read(buffer)) != -1;) {
+                    if (result.size() + length > 256 * 1024) throw new IOException("Google Photos response is too large.");
+                    result.write(buffer, 0, length);
+                }
+                return new JSONObject(new String(result.toByteArray(), StandardCharsets.UTF_8));
+            }
+        } finally {
+            connection.disconnect();
+        }
+    }
+
+    private static Uri download(Context context, String token, String baseUrl) throws IOException {
+        URL source = mediaDownloadUrl(baseUrl);
         String id = UUID.randomUUID().toString();
         var folder = context.getCacheDir().toPath().resolve(PickedPanoramaProvider.FOLDER);
         Files.createDirectories(folder);
@@ -158,8 +249,6 @@ final class GooglePhotosPicker {
         } catch (IOException | RuntimeException failure) {
             Files.deleteIfExists(photo);
             throw failure;
-        } finally {
-            deleteSession(session, token);
         }
     }
 
@@ -191,9 +280,9 @@ final class GooglePhotosPicker {
         return connection;
     }
 
-    private static void deleteSession(String session, String token) {
+    static void deleteSession(Session session) {
         try {
-            var connection = connect(new URL("https://photospicker.googleapis.com/v1/sessions/" + session), token);
+            var connection = connect(new URL(API + "/sessions/" + Uri.encode(session.id())), session.authorization().token());
             connection.setConnectTimeout(2500);
             connection.setReadTimeout(2500);
             try {

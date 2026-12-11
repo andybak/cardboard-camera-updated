@@ -49,6 +49,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 import org.json.JSONException;
 
@@ -66,6 +67,7 @@ public final class LibraryActivity extends Activity {
     private record CameraMode(long revision, boolean panorama) {}
 
     private final ExecutorService media = Executors.newSingleThreadExecutor();
+    private final ExecutorService cloud = Executors.newSingleThreadExecutor();
     private final LruCache<Uri, Bitmap> thumbnails = new LruCache<>(24);
     private Map<Long, CameraMode> cameraModes = Map.of();
     private final PhotoGrid photos = new PhotoGrid();
@@ -79,6 +81,9 @@ public final class LibraryActivity extends Activity {
     private Button photoAccess;
     private boolean galleryVisible;
     private int refreshRequest;
+    private int cloudRequest;
+    private Future<?> cloudTask;
+    private Uri readyCloudPhoto;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -181,7 +186,7 @@ public final class LibraryActivity extends Activity {
 
     private void handleViewerIntent(Intent request) {
         if (GooglePhotosPicker.isReturn(request.getData())) {
-            openGooglePhotosSelection(request.getData());
+            openGooglePhotos(request.getData());
             return;
         }
         if (!request.getBooleanExtra(OpenXrActivity.SHOW_FLAT_FALLBACK, false) || request.getData() == null) return;
@@ -203,6 +208,7 @@ public final class LibraryActivity extends Activity {
         if (capture != null) capture.setEnabled(true);
         updatePhotoAccess();
         refreshPhotos();
+        openCloudPhotoIfVisible();
     }
 
     @Override protected void onStop() {
@@ -284,39 +290,81 @@ public final class LibraryActivity extends Activity {
     }
 
     private void openGooglePhotos() {
-        media.execute(() -> {
+        openGooglePhotos(null);
+    }
+
+    private void openGooglePhotos(Uri response) {
+        int request = ++cloudRequest;
+        readyCloudPhoto = null;
+        if (cloudTask != null) cloudTask.cancel(true);
+        cloudTask = cloud.submit(() -> {
+            GooglePhotosPicker.Session session = null;
             try {
-                Uri page = GooglePhotosPicker.start();
-                runOnUiThread(() -> {
-                    if (isFinishing() || isDestroyed()) return;
+                var authorization = response == null ? GooglePhotosPicker.currentAuthorization()
+                        : GooglePhotosPicker.authorize(response);
+                if (authorization != null) {
                     try {
-                        startActivity(new Intent(Intent.ACTION_VIEW, page));
-                    } catch (ActivityNotFoundException unavailable) {
-                        Toast.makeText(this, "A browser is needed to open Google Photos.", Toast.LENGTH_SHORT).show();
+                        session = GooglePhotosPicker.createSession(authorization);
+                    } catch (GooglePhotosPicker.AuthorizationExpired expired) {
+                        // Open the sign-in page again when Google rejects cached authorization.
+                    }
+                }
+                if (Thread.currentThread().isInterrupted()) return;
+                if (session == null) {
+                    showGooglePhotosPage(request, GooglePhotosPicker.start(), false);
+                    return;
+                }
+                showGooglePhotosPage(request, session.picker(), true);
+                Uri photo = GooglePhotosPicker.awaitSelection(this, session);
+                runOnUiThread(() -> {
+                    if (!isCurrentCloudRequest(request)) return;
+                    readyCloudPhoto = photo;
+                    openCloudPhotoIfVisible();
+                });
+            } catch (InterruptedException cancelled) {
+                Thread.currentThread().interrupt();
+            } catch (IOException | GeneralSecurityException | JSONException | RuntimeException unavailable) {
+                android.util.Log.w(GooglePhotosPicker.TAG, "Picker failed: " + unavailable.getClass().getSimpleName());
+                runOnUiThread(() -> {
+                    if (isCurrentCloudRequest(request) && galleryVisible) {
+                        Toast.makeText(this, "Could not open the Google Photos selection.", Toast.LENGTH_LONG).show();
                     }
                 });
-            } catch (GeneralSecurityException failure) {
-                runOnUiThread(() -> Toast.makeText(this, "Could not start Google Photos.", Toast.LENGTH_SHORT).show());
+            } finally {
+                if (session != null) GooglePhotosPicker.deleteSession(session);
             }
         });
     }
 
-    private void openGooglePhotosSelection(Uri response) {
-        Toast.makeText(this, "Opening panorama…", Toast.LENGTH_SHORT).show();
-        media.execute(() -> {
+    private boolean isCurrentCloudRequest(int request) {
+        return request == cloudRequest && !isFinishing() && !isDestroyed();
+    }
+
+    private void showGooglePhotosPage(int request, Uri page, boolean picker) {
+        runOnUiThread(() -> {
+            if (!isCurrentCloudRequest(request)) return;
+            Intent browser = new Intent(Intent.ACTION_VIEW, page);
+            if (picker) {
+                // A Custom Tab shares the browser's Google sign-in and can return to this activity.
+                Bundle tab = new Bundle();
+                tab.putBinder("android.support.customtabs.extra.SESSION", null);
+                browser.putExtras(tab);
+            }
             try {
-                Uri photo = GooglePhotosPicker.finish(this, response);
-                runOnUiThread(() -> {
-                    if (!isFinishing() && !isDestroyed()) openPhoto(photo, true);
-                });
-            } catch (IOException | GeneralSecurityException | JSONException | RuntimeException unavailable) {
-                android.util.Log.w(GooglePhotosPicker.TAG, "Could not load selection: " + unavailable.getClass().getSimpleName());
-                runOnUiThread(() -> {
-                    if (isFinishing() || isDestroyed()) return;
-                    Toast.makeText(this, "Could not open the Google Photos selection.", Toast.LENGTH_LONG).show();
-                });
+                startActivity(browser);
+            } catch (ActivityNotFoundException unavailable) {
+                cloudTask.cancel(true);
+                Toast.makeText(this, "A browser is needed to open Google Photos.", Toast.LENGTH_SHORT).show();
             }
         });
+    }
+
+    private void openCloudPhotoIfVisible() {
+        if (readyCloudPhoto == null || !galleryVisible || isFinishing() || isDestroyed()) return;
+        Uri photo = readyCloudPhoto;
+        readyCloudPhoto = null;
+        android.util.Log.d(GooglePhotosPicker.TAG, "Opening selected panorama");
+        openPhoto(photo, true);
     }
 
     private void openPhotoPicker() {
@@ -348,6 +396,7 @@ public final class LibraryActivity extends Activity {
 
     @Override protected void onDestroy() {
         media.shutdownNow();
+        cloud.shutdownNow();
         super.onDestroy();
     }
 
