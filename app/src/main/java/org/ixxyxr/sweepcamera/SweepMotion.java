@@ -13,6 +13,7 @@ final class SweepMotion {
     private static final double WARN_SPEED = Math.toRadians(22);
     private static final double MAX_PITCH_FROM_START = Math.toRadians(25);
     private static final double MAX_ROLL = Math.toRadians(30);
+    private static final double HEADSET_FRAME_STEP = Math.toRadians(1);
 
     private final boolean filterFramesByHeading;
     private boolean started;
@@ -91,7 +92,11 @@ final class SweepMotion {
     }
 
     private boolean keepFrame(PoseTimeline.Pose pose) {
-        if (!filterFramesByHeading && pose.cameraCenter() == null) return true;
+        if (pose.cameraCenter() != null) {
+            double advance = direction == 0 ? Math.abs(yaw - lastKept) : direction * (yaw - lastKept);
+            return advance >= HEADSET_FRAME_STEP;
+        }
+        if (!filterFramesByHeading) return true;
         double heading = headingDegrees(pose);
         if (Math.abs(heading - recordedHeading) < .5) return false;
         recordedHeading = heading;

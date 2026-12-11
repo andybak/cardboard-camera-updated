@@ -233,6 +233,22 @@ public final class CaptureTimingCheck {
         require(seam.observe(pose(179.9, 0, 0, 0)).takeFrame()
                         && seam.observe(pose(180.1, 0, 0, 33)).takeFrame(),
                 "the original Daydream filter records across its heading seam");
+
+        SweepMotion headset = new SweepMotion(false);
+        require(headset.observe(headsetPose(0, 0)).takeFrame()
+                        && !headset.observe(headsetPose(.4, 33)).takeFrame()
+                        && headset.observe(headsetPose(1.5, 66)).takeFrame()
+                        && !headset.observe(headsetPose(2, 99)).takeFrame()
+                        && headset.observe(headsetPose(2.6, 132)).takeFrame()
+                        && !headset.observe(headsetPose(1.4, 165)).takeFrame(),
+                "headset capture samples forward motion and skips duplicate or reversed views");
+    }
+
+    private static PoseTimeline.Pose headsetPose(double yaw, long millis) {
+        var orientation = pose(yaw, 0, 0, millis);
+        return new PoseTimeline.Pose(orientation.time(), orientation.right(), orientation.down(),
+                orientation.forward(), orientation.roll(), orientation.forward().scaled(.16),
+                new SweepStitcher.Vector(0, 0, 0));
     }
 
     private static PoseTimeline.Pose pose(double yaw, double pitch, double roll, long millis) {

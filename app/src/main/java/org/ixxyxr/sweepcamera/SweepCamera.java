@@ -67,8 +67,8 @@ final class SweepCamera implements AutoCloseable {
     private Range<Integer> frameRate;
     private int sensorOrientation;
     private Surface preview;
-    private boolean useCameraTexture = true;
-    private boolean allowPlanarAvc = true;
+    private boolean useCameraTexture;
+    private boolean allowPlanarAvc;
     private CameraFrameSurface cameraTexture;
     private ImageReader reader;
     private PoseHistory poses;
@@ -102,6 +102,8 @@ final class SweepCamera implements AutoCloseable {
         this.listener = listener;
         this.headsetPoses = headsetPoses;
         useCameraTexture = texture != null;
+        // Keep each headset pose paired with its own image across the vendor's camera and codec clocks.
+        allowPlanarAvc = headsetPoses == null;
         thread.start();
         worker = new Handler(thread.getLooper());
         worker.post(this::open);

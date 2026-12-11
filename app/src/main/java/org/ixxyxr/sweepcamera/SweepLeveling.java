@@ -110,8 +110,9 @@ record SweepLeveling(Vector xAxis, Vector yAxis, Vector up) {
         for (Frame frame : frames) {
             Vector forward = transform(frame.forward());
             double correction = Math.IEEEremainder(Math.atan2(forward.x(), forward.y()) - frame.yaw(), SweepStitcher.TURN);
+            Vector center = frame.cameraCenter() == null ? null : transform(frame.cameraCenter());
             leveled.add(new Frame(frame.image(), frame.yaw() + correction,
-                    transform(frame.right()), transform(frame.down()), forward));
+                    transform(frame.right()), transform(frame.down()), forward, center));
         }
         return leveled;
     }
