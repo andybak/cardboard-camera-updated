@@ -25,6 +25,12 @@ The shell build runs on macOS or Linux with Bash, CMake, a C++ build tool, curl,
 
 The script verifies the Google VR and Khronos OpenXR archives before using them and writes a signed debug APK to `build/cardboard-camera-debug.apk`. Set `ANDROID_NDK_HOME` if the NDK is installed separately from the Android SDK.
 
+## Google Photos on devices without Play Services
+
+**Cloud photos** uses Android’s Photo Picker when the Google Photos cloud provider and Play Services are available. Otherwise it opens the browser picker in `docs/google-photos`. The page requests access to one selected photo and returns it to the app. The app downloads the JPEG directly from Google for viewing.
+
+To configure the browser picker, publish `docs` over HTTPS, enable the Google Photos Picker API in a Google Cloud project, and create an OAuth Web application client with the site’s origin. Set the public client ID in `docs/google-photos/config.js`. For a fork, also update the page URL in `GooglePhotosPicker.java`. [Google Photos API setup](https://developers.google.com/photos/overview/configure-your-app)
+
 ## Optional capture checks
 
 The `scripts`, `checks`, `replay`, and `reference` directories contain the capture replay and comparison tools. The scripts below also require Python 3 and FFmpeg. Use a Cardboard Camera photo with audio as the check fixture and supply your own copy of the original APK to build the ARMv7 reference harness.

@@ -37,6 +37,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.IOException;
+import java.security.GeneralSecurityException;
 import java.text.DateFormat;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -48,6 +49,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+
+import org.json.JSONException;
 
 public final class LibraryActivity extends Activity {
     private static final int TAKE_PANORAMA = 1;
@@ -113,13 +116,22 @@ public final class LibraryActivity extends Activity {
 
         LinearLayout galleryActions = new LinearLayout(this);
         galleryActions.setGravity(Gravity.END);
-        if (hasPhotoPicker()) {
-            Button cloudPhotos = button(headset ? "Browse photos" : "Cloud photos", 0xff292d40, Color.WHITE);
-            cloudPhotos.setOnClickListener(v -> openPhotoPicker());
+        boolean platformCloud = hasPhotoPicker() && GooglePhotosPicker.hasAndroidCloudPicker(this);
+        if (!platformCloud && hasPhotoPicker()) {
+            Button browse = button("Browse photos", 0xff292d40, Color.WHITE);
+            browse.setOnClickListener(v -> openPhotoPicker());
             var openLayout = new LinearLayout.LayoutParams(0, dp(48), 1);
             openLayout.setMarginEnd(dp(8));
-            galleryActions.addView(cloudPhotos, openLayout);
+            galleryActions.addView(browse, openLayout);
         }
+        Button cloudPhotos = button("Cloud photos", 0xff292d40, Color.WHITE);
+        cloudPhotos.setOnClickListener(v -> {
+            if (platformCloud) openPhotoPicker();
+            else openGooglePhotos();
+        });
+        var cloudLayout = new LinearLayout.LayoutParams(0, dp(48), 1);
+        cloudLayout.setMarginEnd(dp(8));
+        galleryActions.addView(cloudPhotos, cloudLayout);
         photoAccess = button("Allow photo access", 0xff292d40, Color.WHITE);
         photoAccess.setOnClickListener(v -> requestPhotoAccess());
         galleryActions.addView(photoAccess, new LinearLayout.LayoutParams(-2, dp(48)));
@@ -154,19 +166,24 @@ public final class LibraryActivity extends Activity {
         }
         setContentView(root);
 
-        if (state == null && !hasFullPhotoAccess() && !hasSelectedPhotoAccess()
+        if (state == null && !GooglePhotosPicker.isReturn(getIntent().getData()) && !hasFullPhotoAccess()
+                && !hasSelectedPhotoAccess()
                 && !getPreferences(MODE_PRIVATE).getBoolean(ASKED_PHOTO_ACCESS, false)) {
             requestPhotoAccess();
         }
-        if (state == null) showFlatFallback(getIntent());
+        if (state == null) handleViewerIntent(getIntent());
     }
 
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
-        showFlatFallback(intent);
+        handleViewerIntent(intent);
     }
 
-    private void showFlatFallback(Intent request) {
+    private void handleViewerIntent(Intent request) {
+        if (GooglePhotosPicker.isReturn(request.getData())) {
+            openGooglePhotosSelection(request.getData());
+            return;
+        }
         if (!request.getBooleanExtra(OpenXrActivity.SHOW_FLAT_FALLBACK, false) || request.getData() == null) return;
         Toast.makeText(this, "OpenXR is unavailable. Opening in flat view.", Toast.LENGTH_SHORT).show();
         startActivity(new Intent(this, PanoramaActivity.class).setData(request.getData())
@@ -264,6 +281,42 @@ public final class LibraryActivity extends Activity {
     private static boolean hasPhotoPicker() {
         return Build.VERSION.SDK_INT >= 33 || (Build.VERSION.SDK_INT >= 30
                 && SdkExtensions.getExtensionVersion(Build.VERSION_CODES.R) >= 2);
+    }
+
+    private void openGooglePhotos() {
+        media.execute(() -> {
+            try {
+                Uri page = GooglePhotosPicker.start();
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    try {
+                        startActivity(new Intent(Intent.ACTION_VIEW, page));
+                    } catch (ActivityNotFoundException unavailable) {
+                        Toast.makeText(this, "A browser is needed to open Google Photos.", Toast.LENGTH_SHORT).show();
+                    }
+                });
+            } catch (GeneralSecurityException failure) {
+                runOnUiThread(() -> Toast.makeText(this, "Could not start Google Photos.", Toast.LENGTH_SHORT).show());
+            }
+        });
+    }
+
+    private void openGooglePhotosSelection(Uri response) {
+        Toast.makeText(this, "Opening panorama…", Toast.LENGTH_SHORT).show();
+        media.execute(() -> {
+            try {
+                Uri photo = GooglePhotosPicker.finish(this, response);
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed()) openPhoto(photo, true);
+                });
+            } catch (IOException | GeneralSecurityException | JSONException | RuntimeException unavailable) {
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    Toast.makeText(this, "Could not open the Google Photos selection. Choose a panorama JPEG.",
+                            Toast.LENGTH_LONG).show();
+                });
+            }
+        });
     }
 
     private void openPhotoPicker() {

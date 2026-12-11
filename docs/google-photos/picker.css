@@ -1,0 +1,23 @@
+:root {
+  color-scheme: dark;
+  font: 1rem/1.5 system-ui, sans-serif;
+  color: #f1f2fa;
+  background: #151823;
+}
+
+main { max-width: 30rem; margin: 12vh auto 0; padding: 1.5rem; }
+h1 { margin: 0; }
+p { color: #c4c6d7; }
+[hidden] { display: none !important; }
+button, a:not(.privacy) {
+  display: inline-block;
+  border: 0;
+  border-radius: 0.7rem;
+  padding: 0.75rem 1rem;
+  color: #151823;
+  background: #c8caff;
+  font: inherit;
+  text-decoration: none;
+  cursor: pointer;
+}
+.privacy { display: block; width: fit-content; margin-top: 2rem; color: #c4c6d7; }
