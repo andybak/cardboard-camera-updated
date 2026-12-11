@@ -106,6 +106,7 @@ if (!state?.match(/^[\w-]{43}$/) || !publicKey?.match(/^[\w-]{380,420}$/)) {
   const oauth = google.accounts.oauth2.initTokenClient({
     client_id: googlePhotosClientId,
     scope,
+    prompt: '',
     include_granted_scopes: false,
     callback: response => {
       if (!response.access_token || !google.accounts.oauth2.hasGrantedAllScopes(response, scope)) {
