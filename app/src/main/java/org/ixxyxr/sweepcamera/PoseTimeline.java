@@ -58,7 +58,13 @@ final class PoseTimeline {
     }
 
     record Pose(long time, SweepStitcher.Vector right, SweepStitcher.Vector down,
-                SweepStitcher.Vector forward, double roll) {
+                SweepStitcher.Vector forward, double roll, SweepStitcher.Vector cameraCenter,
+                SweepStitcher.Vector orbitOrigin) {
+        Pose(long time, SweepStitcher.Vector right, SweepStitcher.Vector down,
+             SweepStitcher.Vector forward, double roll) {
+            this(time, right, down, forward, roll, null, null);
+        }
+
         double yaw() {
             return Math.atan2(forward.x(), forward.y());
         }
@@ -68,11 +74,14 @@ final class PoseTimeline {
         }
     }
 
-    private record Sample(long time, Quaternion orientation) {}
+    record CameraMount(Quaternion cameraToHead, SweepStitcher.Vector offset) {}
+
+    private record Sample(long time, Quaternion orientation, SweepStitcher.Vector position) {}
 
     private final ArrayDeque<Sample> history = new ArrayDeque<>();
     private final double cosMount;
     private final double sinMount;
+    private CameraMount cameraMount;
 
     PoseTimeline(int sensorOrientation) {
         double angle = Math.toRadians(sensorOrientation);
@@ -80,9 +89,17 @@ final class PoseTimeline {
         sinMount = Math.sin(angle);
     }
 
-    synchronized void add(long time, Quaternion orientation) {
+    synchronized void setCameraMount(CameraMount mount) {
+        cameraMount = mount;
+    }
+
+    void add(long time, Quaternion orientation) {
+        add(time, orientation, null);
+    }
+
+    synchronized void add(long time, Quaternion orientation, SweepStitcher.Vector position) {
         if (history.isEmpty() || time > history.getLast().time()) {
-            history.addLast(new Sample(time, orientation.normalized()));
+            history.addLast(new Sample(time, orientation.normalized(), position));
             if (history.size() > 192) {
                 history.removeFirst();
             }
@@ -95,12 +112,12 @@ final class PoseTimeline {
             return null;
         }
         if (time >= newer.time()) {
-            return time - newer.time() <= MAX_STALE_NANOS ? pose(time, newer.orientation()) : null;
+            return time - newer.time() <= MAX_STALE_NANOS ? pose(time, newer.orientation(), newer.position()) : null;
         }
         for (Iterator<Sample> it = history.descendingIterator(); it.hasNext();) {
             Sample older = it.next();
             if (time == older.time()) {
-                return pose(time, older.orientation());
+                return pose(time, older.orientation(), older.position());
             }
             if (time > older.time()) {
                 long span = newer.time() - older.time();
@@ -108,7 +125,9 @@ final class PoseTimeline {
                     return null;
                 }
                 double fraction = (double) (time - older.time()) / span;
-                return pose(time, older.orientation().interpolate(newer.orientation(), fraction));
+                var position = older.position() == null || newer.position() == null ? null
+                        : older.position().plus(newer.position().minus(older.position()).scaled(fraction));
+                return pose(time, older.orientation().interpolate(newer.orientation(), fraction), position);
             }
             newer = older;
         }
@@ -122,10 +141,22 @@ final class PoseTimeline {
     synchronized Pose latestForFrame(long frameTime, long callbackNow) {
         Sample latest = history.peekLast();
         if (latest == null || callbackNow - latest.time() > MAX_STALE_NANOS) return null;
-        return pose(frameTime, latest.orientation());
+        return pose(frameTime, latest.orientation(), latest.position());
     }
 
-    private Pose pose(long time, Quaternion orientation) {
+    private Pose pose(long time, Quaternion orientation, SweepStitcher.Vector position) {
+        if (cameraMount != null) {
+            if (position == null) return null;
+            Quaternion camera = orientation.times(cameraMount.cameraToHead());
+            var right = camera.rotate(1, 0, 0);
+            var down = camera.rotate(0, 1, 0);
+            var offset = cameraMount.offset();
+            var center = position.plus(orientation.rotate(offset.x(), offset.y(), offset.z()));
+            // Estimate the sweep's pivot behind the eyes, where a seated head turn starts.
+            var pivot = position.plus(orientation.rotate(0, 0, .10));
+            return new Pose(time, right, down, camera.rotate(0, 0, 1),
+                    Math.atan2(right.z(), -down.z()), center, pivot);
+        }
         SweepStitcher.Vector right = orientation.rotate(cosMount, -sinMount, 0);
         SweepStitcher.Vector down = orientation.rotate(-sinMount, -cosMount, 0);
         double naturalRightUp = right.z() * cosMount - down.z() * sinMount;

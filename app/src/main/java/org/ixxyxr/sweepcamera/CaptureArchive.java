@@ -37,8 +37,14 @@ final class CaptureArchive {
             var right = frame.right();
             var down = frame.down();
             var forward = frame.forward();
-            row(modern, frame.yaw(), right.x(), right.y(), right.z(), down.x(), down.y(), down.z(),
-                    forward.x(), forward.y(), forward.z());
+            var center = frame.cameraCenter();
+            if (center == null) {
+                row(modern, frame.yaw(), right.x(), right.y(), right.z(), down.x(), down.y(), down.z(),
+                        forward.x(), forward.y(), forward.z());
+            } else {
+                row(modern, frame.yaw(), right.x(), right.y(), right.z(), down.x(), down.y(), down.z(),
+                        forward.x(), forward.y(), forward.z(), center.x(), center.y(), center.z());
+            }
             // Original poses are the column-major world-to-camera matrix after
             // rotating the world axes -90° about X. The camera axes already
             // include the mount angle, so the exported virtual sensor is at 0°.

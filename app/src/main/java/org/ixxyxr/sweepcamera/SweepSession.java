@@ -37,6 +37,7 @@ final class SweepSession {
     private final List<SweepStitcher.Frame> frames = new ArrayList<>();
     private final List<Long> frameTimesNanos = new ArrayList<>();
     private final SweepMotion motion;
+    private SweepStitcher.Vector orbitOrigin;
     private SweepAudio audio;
     private SweepVideo.Encoder video;
 
@@ -79,7 +80,9 @@ final class SweepSession {
         if (update.takeFrame()) {
             if (audio != null && frames.isEmpty()) audio.firstFrame();
             Path path = captureFrame(image, pose.time());
-            frames.add(new SweepStitcher.Frame(path, update.yaw(), pose.right(), pose.down(), pose.forward()));
+            if (frames.isEmpty()) orbitOrigin = pose.orbitOrigin();
+            var center = orbitOrigin == null ? null : pose.cameraCenter().minus(orbitOrigin);
+            frames.add(new SweepStitcher.Frame(path, update.yaw(), pose.right(), pose.down(), pose.forward(), center));
             frameTimesNanos.add(pose.time());
         }
         return update;

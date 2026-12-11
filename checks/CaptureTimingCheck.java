@@ -5,6 +5,7 @@ public final class CaptureTimingCheck {
 
     public static void main(String[] args) {
         checkOrientationHistory();
+        checkHeadsetCameraMount();
         checkRawImu();
         checkCameraClock();
         checkCameraTextureAxes();
@@ -87,6 +88,22 @@ public final class CaptureTimingCheck {
         var earlyGap = startingImu.orientation().rotate(0, 0, -1);
         near(Math.atan2(earlyGap.x(), earlyGap.y()), -.036, 1e-8,
                 "the first regular gyro step is already available to reuse across a gap");
+    }
+
+    private static void checkHeadsetCameraMount() {
+        var timeline = new PoseTimeline(0);
+        // A forward-facing camera has image X right, Y down, and optical Z forward.
+        timeline.setCameraMount(new PoseTimeline.CameraMount(new PoseTimeline.Quaternion(0, 1, 0, 0),
+                new SweepStitcher.Vector(-.03, -.02, -.06)));
+        var level = rotation(0, 0);
+        timeline.add(100 * MS, level, new SweepStitcher.Vector(0, 0, 1.5));
+        timeline.add(120 * MS, level, new SweepStitcher.Vector(.04, 0, 1.5));
+        var middle = timeline.at(110 * MS);
+        near(middle.forward().y(), 1, 1e-10, "the headset camera faces forward");
+        near(middle.down().z(), -1, 1e-10, "the headset image points down without an extra sensor rotation");
+        near(middle.cameraCenter().x(), -.01, 1e-10, "the camera center follows the interpolated head position");
+        near(middle.cameraCenter().y(), .06, 1e-10, "camera translation puts the lens in front of the headset");
+        near(middle.orbitOrigin().y(), -.10, 1e-10, "the sweep begins with a pivot behind the headset");
     }
 
     private static PoseTimeline.Quaternion rotation(double yaw, double pitch) {

@@ -69,16 +69,21 @@ final class SweepStitcher {
         Frame apply(Frame frame) {
             Vector forward = apply(frame.forward());
             double deltaYaw = Math.IEEEremainder(Math.atan2(forward.x(), forward.y()) - frame.yaw(), TURN);
-            return new Frame(frame.image(), frame.yaw() + deltaYaw, apply(frame.right()), apply(frame.down()), forward);
+            var center = frame.cameraCenter() == null ? null : apply(frame.cameraCenter());
+            return new Frame(frame.image(), frame.yaw() + deltaYaw, apply(frame.right()), apply(frame.down()), forward, center);
         }
     }
-    record Frame(Path image, double yaw, Vector right, Vector down, Vector forward) {
+    record Frame(Path image, double yaw, Vector right, Vector down, Vector forward, Vector cameraCenter) {
+        Frame(Path image, double yaw, Vector right, Vector down, Vector forward) {
+            this(image, yaw, right, down, forward, null);
+        }
+
         Vector ray(double u, double v) {
             return forward.plus(right.scaled(u)).plus(down.scaled(v));
         }
 
         Vector nominalCenter() {
-            return forward.scaled(CAMERA_ORBIT_METERS);
+            return cameraCenter == null ? forward.scaled(CAMERA_ORBIT_METERS) : cameraCenter;
         }
     }
     record Raster(int width, int height, int[] pixels) {}

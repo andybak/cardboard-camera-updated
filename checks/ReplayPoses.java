@@ -30,12 +30,13 @@ record ReplayPoses(SweepStitcher.Calibration camera, boolean exposureLocked, Lis
             var frames = new ArrayList<SweepStitcher.Frame>();
             for (String row; (row = reader.readLine()) != null;) {
                 columns = row.trim().split("\\s+");
-                if (columns.length != 10) {
-                    throw new IOException("Each pose must have yaw and the right, down and forward vectors.");
+                if (columns.length != 10 && columns.length != 13) {
+                    throw new IOException("Each pose must have yaw and the right, down and forward vectors, with an optional camera center.");
                 }
-                value = numbers(columns, 10);
+                value = numbers(columns, columns.length);
                 Path image = imagePath.apply(frames.size() + 1);
-                frames.add(new SweepStitcher.Frame(image, value[0], vector(value, 1), vector(value, 4), vector(value, 7)));
+                var center = value.length == 13 ? vector(value, 10) : null;
+                frames.add(new SweepStitcher.Frame(image, value[0], vector(value, 1), vector(value, 4), vector(value, 7), center));
             }
             return new ReplayPoses(camera, exposureLocked, frames);
         }

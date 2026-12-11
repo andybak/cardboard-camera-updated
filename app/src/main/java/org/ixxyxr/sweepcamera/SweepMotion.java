@@ -91,7 +91,7 @@ final class SweepMotion {
     }
 
     private boolean keepFrame(PoseTimeline.Pose pose) {
-        if (!filterFramesByHeading) return true;
+        if (!filterFramesByHeading && pose.cameraCenter() == null) return true;
         double heading = headingDegrees(pose);
         if (Math.abs(heading - recordedHeading) < .5) return false;
         recordedHeading = heading;
