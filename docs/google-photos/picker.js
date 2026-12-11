@@ -10,6 +10,7 @@ const website = document.getElementById('website');
 const request = new URLSearchParams(location.hash.slice(1));
 const state = request.get('state');
 const publicKey = request.get('publicKey');
+const authorizeOnly = request.get('mode') === 'authorize';
 history.replaceState(null, '', location.pathname);
 
 function bytes(encoded) {
@@ -97,6 +98,19 @@ async function selectPhoto(token) {
   }
 }
 
+async function returnAuthorization(response) {
+  try {
+    const expiresIn = Number(response.expires_in);
+    if (!Number.isFinite(expiresIn) || expiresIn <= 30) throw new Error('Invalid authorization lifetime');
+    open.href = await makeAppLink({ token: response.access_token, expiresIn });
+    open.textContent = 'Continue to Google Photos';
+    open.hidden = false;
+    status.textContent = 'Google Photos is connected.';
+  } catch {
+    retry('Could not connect Google Photos. Try again.');
+  }
+}
+
 if (!state?.match(/^[\w-]{43}$/) || !publicKey?.match(/^[\w-]{380,420}$/)) {
   status.textContent = 'Start from Cloud photos in Cardboard Camera.';
 } else if (!googlePhotosClientId || !window.google?.accounts?.oauth2 || !crypto.subtle) {
@@ -113,8 +127,12 @@ if (!state?.match(/^[\w-]{43}$/) || !publicKey?.match(/^[\w-]{380,420}$/)) {
         retry('Google Photos access was not granted.');
         return;
       }
-      status.textContent = 'Opening Google Photos…';
-      selectPhoto(response.access_token);
+      if (authorizeOnly) {
+        returnAuthorization(response);
+      } else {
+        status.textContent = 'Opening Google Photos…';
+        selectPhoto(response.access_token);
+      }
     },
     error_callback: () => retry('Google sign-in did not finish. Try again.')
   });
