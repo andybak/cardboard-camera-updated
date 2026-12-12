@@ -8,6 +8,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.database.ContentObserver;
+import android.database.SQLException;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -50,6 +51,7 @@ import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.function.Consumer;
 
 import org.json.JSONException;
 
@@ -64,18 +66,25 @@ public final class LibraryActivity extends Activity {
     private static final int ACCENT = 0xffc8caff;
     private static final String TITLE = "Cardboard Camera";
     static final String CAPTURE_NOTICE = "captureNotice";
+    private static final ExecutorService PHOTO_SCAN = Executors.newSingleThreadExecutor();
 
     record Photo(Uri uri, String date) {}
     private record CameraMode(long revision, boolean panorama) {}
+    private enum ScanStatus { SEARCHING, COMPLETE, FAILED }
 
-    private final ExecutorService media = Executors.newSingleThreadExecutor();
+    private final ExecutorService thumbnailWorker = Executors.newSingleThreadExecutor();
     private final ExecutorService cloud = Executors.newSingleThreadExecutor();
     private final LruCache<Uri, Bitmap> thumbnails = new LruCache<>(24);
     private Map<Long, CameraMode> cameraModes = Map.of();
     private final PhotoGrid photos = new PhotoGrid();
-    private final ContentObserver mediaObserver = new ContentObserver(new Handler(Looper.getMainLooper())) {
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final Runnable refreshChangedPhotos = this::refreshPhotos;
+    private final ContentObserver mediaObserver = new ContentObserver(main) {
         @Override public void onChange(boolean selfChange) {
-            if (galleryVisible) refreshPhotos();
+            if (galleryVisible) {
+                main.removeCallbacks(refreshChangedPhotos);
+                main.postDelayed(refreshChangedPhotos, 200);
+            }
         }
     };
     private TextView empty;
@@ -83,6 +92,7 @@ public final class LibraryActivity extends Activity {
     private Button photoAccess;
     private boolean galleryVisible;
     private int refreshRequest;
+    private Future<?> photoScan;
     private int cloudRequest;
     private Future<?> cloudTask;
     private Uri readyCloudPhoto;
@@ -155,9 +165,10 @@ public final class LibraryActivity extends Activity {
         grid.setAdapter(photos);
         grid.setOnItemClickListener((parent, view, index, id) -> openPhoto(photos.getItem(index).uri(), false));
         library.addView(grid, new FrameLayout.LayoutParams(-1, -1));
-        empty = text("Your panoramas will appear here", 16);
+        empty = text("Looking for panoramas…", 16);
         empty.setTextColor(0xffb9bfce);
         empty.setGravity(Gravity.CENTER);
+        empty.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         library.addView(empty, new FrameLayout.LayoutParams(-1, -1));
         grid.setEmptyView(empty);
         root.addView(library, new LinearLayout.LayoutParams(-1, 0, 1));
@@ -221,27 +232,49 @@ public final class LibraryActivity extends Activity {
 
     @Override protected void onStop() {
         galleryVisible = false;
+        main.removeCallbacks(refreshChangedPhotos);
         getContentResolver().unregisterContentObserver(mediaObserver);
         super.onStop();
     }
 
     private void refreshPhotos() {
+        main.removeCallbacks(refreshChangedPhotos);
         int request = ++refreshRequest;
-        media.execute(() -> {
-            List<Photo> images;
+        if (photoScan != null) photoScan.cancel(true);
+        empty.setText("Looking for panoramas…");
+        boolean showEarlyMatches = photos.items.isEmpty();
+        photoScan = PHOTO_SCAN.submit(() -> {
+            Consumer<List<Photo>> earlyMatches = images -> {
+                if (showEarlyMatches && !images.isEmpty()) publishPhotos(request, images, ScanStatus.SEARCHING);
+            };
+            List<Photo> images = List.of();
+            ScanStatus status = ScanStatus.COMPLETE;
             try {
-                images = readLibrary(this);
-                addCameraSweeps(images);
-            } catch (SecurityException inaccessible) {
-                images = List.of();
+                images = readLibrary(this, earlyMatches);
+                if (Thread.currentThread().isInterrupted()) return;
+                earlyMatches.accept(images);
+                addCameraSweeps(images, earlyMatches);
+            } catch (SecurityException | SQLException inaccessible) {
+                status = ScanStatus.FAILED;
             }
-            List<Photo> result = images;
-            runOnUiThread(() -> {
-                if (!isDestroyed() && request == refreshRequest) {
-                    photos.items = result;
-                    photos.notifyDataSetChanged();
-                }
-            });
+            publishPhotos(request, images, status);
+        });
+    }
+
+    private void publishPhotos(int request, List<Photo> images, ScanStatus status) {
+        if (Thread.currentThread().isInterrupted()) return;
+        List<Photo> result = List.copyOf(images);
+        runOnUiThread(() -> {
+            if (isDestroyed() || isFinishing() || request != refreshRequest) return;
+            if (status != ScanStatus.SEARCHING) {
+                empty.setText(status == ScanStatus.FAILED ? "Couldn’t check local photos."
+                        : hasFullPhotoAccess() ? "No panoramas found"
+                        : hasSelectedPhotoAccess() ? "No panoramas in the selected photos" : "Your panoramas will appear here");
+            }
+            if (!photos.items.equals(result)) {
+                photos.items = result;
+                photos.notifyDataSetChanged();
+            }
         });
     }
 
@@ -264,8 +297,11 @@ public final class LibraryActivity extends Activity {
     @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(request, permissions, results);
         if (request == READ_PHOTOS) {
+            photos.items = List.of();
+            thumbnails.evictAll();
             updatePhotoAccess();
             refreshPhotos();
+            photos.notifyDataSetChanged();
         } else if (request == QUEST_CAMERA_ACCESS) {
             if (hasQuestCameraAccess()) openQuestCapture();
             else Toast.makeText(this, "Allow headset camera access to take a panorama.", Toast.LENGTH_LONG).show();
@@ -300,7 +336,6 @@ public final class LibraryActivity extends Activity {
         boolean selected = hasSelectedPhotoAccess();
         photoAccess.setVisibility(full ? View.GONE : View.VISIBLE);
         photoAccess.setText(selected ? "Manage photo access" : "Allow photo access");
-        empty.setText(full || selected ? "No panoramas found" : "Your panoramas will appear here");
     }
 
     private static String fullPhotoPermission() {
@@ -429,50 +464,65 @@ public final class LibraryActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
-        media.shutdownNow();
+        if (photoScan != null) photoScan.cancel(true);
+        thumbnailWorker.shutdownNow();
         cloud.shutdownNow();
         super.onDestroy();
     }
 
-    private void addCameraSweeps(List<Photo> results) {
+    private void addCameraSweeps(List<Photo> results, Consumer<List<Photo>> earlyMatches) {
         var alreadyListed = new HashSet<Uri>();
         for (Photo photo : results) alreadyListed.add(photo.uri());
 
         Uri images = MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
-        String revision = Build.VERSION.SDK_INT >= 30 ? MediaStore.Images.Media.GENERATION_MODIFIED
+        boolean hasGenerations = Build.VERSION.SDK_INT >= 30;
+        String revision = hasGenerations ? MediaStore.Images.Media.GENERATION_MODIFIED
                 : MediaStore.Images.Media.DATE_MODIFIED;
         String[] columns = {MediaStore.Images.Media._ID, MediaStore.Images.Media.DATE_TAKEN,
-                MediaStore.Images.Media.DATE_ADDED, revision};
+                MediaStore.Images.Media.DATE_ADDED, revision, MediaStore.Images.Media.VOLUME_NAME};
         var currentModes = new HashMap<Long, CameraMode>();
         var dates = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT);
-        try (var cursor = getContentResolver().query(images, columns, MediaStore.Images.Media.MIME_TYPE + " = ?",
-                new String[]{"image/jpeg"}, null)) {
-            while (cursor != null && cursor.moveToNext() && !Thread.currentThread().isInterrupted()) {
+        try (var index = new CameraSweepIndex(this);
+             var cursor = getContentResolver().query(images, columns, MediaStore.Images.Media.MIME_TYPE + " = ?",
+                     new String[]{"image/jpeg"}, MediaStore.Images.Media._ID + " DESC")) {
+            if (cursor == null) throw new SQLException("Could not query local JPEGs.");
+            while (!Thread.currentThread().isInterrupted() && cursor.moveToNext()) {
                 long id = cursor.getLong(0);
                 Uri uri = ContentUris.withAppendedId(images, id);
                 if (alreadyListed.contains(uri)) continue;
-                long modified = cursor.getLong(3);
-                CameraMode mode = cameraModes.get(id);
-                if (mode == null || mode.revision() != modified) {
+                long modified = cursor.isNull(3) ? -1 : cursor.getLong(3);
+                String volume = cursor.getString(4);
+                String key = Long.toString(id);
+                CameraMode memory = modified < 0 ? null : cameraModes.get(id);
+                Boolean detected = hasGenerations ? index.find(volume, key, modified)
+                        : memory != null && memory.revision() == modified ? memory.panorama() : null;
+                if (detected == null) {
                     try {
-                        mode = new CameraMode(modified, PanoramaPhoto.isNothingSweep(this, uri));
+                        detected = PanoramaPhoto.isNothingSweep(this, uri);
                     } catch (IOException | SecurityException inaccessible) {
                         continue;
                     }
+                    if (hasGenerations) index.put(volume, key, modified, detected);
                 }
-                currentModes.put(id, mode);
-                if (mode.panorama()) {
+                if (!hasGenerations && modified >= 0) currentModes.put(id, new CameraMode(modified, detected));
+                if (detected) {
+                    boolean first = results.isEmpty();
                     long date = cursor.getLong(1);
                     if (date <= 0) date = cursor.getLong(2) * 1000;
                     results.add(new Photo(uri, dates.format(new Date(date))));
+                    if (first) earlyMatches.accept(results);
                 }
             }
         }
-        cameraModes = currentModes;
+        if (!Thread.currentThread().isInterrupted()) cameraModes = currentModes;
         results.sort(Comparator.comparingLong((Photo photo) -> ContentUris.parseId(photo.uri())).reversed());
     }
 
     static List<Photo> readLibrary(Context context) {
+        return readLibrary(context, ignored -> {});
+    }
+
+    private static List<Photo> readLibrary(Context context, Consumer<List<Photo>> earlyMatches) {
         Uri images = MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
         String[] columns = {MediaStore.Images.Media._ID, MediaStore.Images.Media.DATE_TAKEN,
                 MediaStore.Images.Media.DATE_ADDED, MediaStore.Images.Media.DISPLAY_NAME};
@@ -483,18 +533,27 @@ public final class LibraryActivity extends Activity {
         String[] matches = {"%.vr%.jpg", Environment.DIRECTORY_DCIM + "/CardboardCamera%", "%.jpg",
                 Environment.DIRECTORY_PICTURES + "/", "PANO________________.jpg"};
         var results = new ArrayList<Photo>();
+        var readMetadata = new ArrayList<Photo>();
         var dates = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT);
         try (var cursor = context.getContentResolver().query(images, columns, selection, matches,
                 MediaStore.Images.Media._ID + " DESC")) {
-            while (cursor != null && cursor.moveToNext()) {
+            if (cursor == null) throw new SQLException("Could not query local panoramas.");
+            while (!Thread.currentThread().isInterrupted() && cursor.moveToNext()) {
                 Uri uri = ContentUris.withAppendedId(images, cursor.getLong(0));
-                String filename = cursor.getString(3).toLowerCase(Locale.ROOT);
-                if (!filename.contains(".vr") && !canReadPanorama(context, uri)) continue;
+                String filename = cursor.getString(3);
                 long date = cursor.getLong(1);
                 if (date <= 0) date = cursor.getLong(2) * 1000;
-                results.add(new Photo(uri, dates.format(new Date(date))));
+                var photo = new Photo(uri, dates.format(new Date(date)));
+                if (filename != null && filename.toLowerCase(Locale.ROOT).contains(".vr")) results.add(photo);
+                else readMetadata.add(photo);
             }
         }
+        earlyMatches.accept(results);
+        for (Photo photo : readMetadata) {
+            if (Thread.currentThread().isInterrupted()) break;
+            if (canReadPanorama(context, photo.uri())) results.add(photo);
+        }
+        results.sort(Comparator.comparingLong((Photo photo) -> ContentUris.parseId(photo.uri())).reversed());
         return results;
     }
 
@@ -567,7 +626,7 @@ public final class LibraryActivity extends Activity {
             Bitmap cached = thumbnails.get(photo.uri());
             image.setImageBitmap(cached);
             if (cached == null) {
-                media.execute(() -> {
+                thumbnailWorker.execute(() -> {
                     try {
                         Bitmap thumbnail = getContentResolver().loadThumbnail(photo.uri(), new Size(dp(200), dp(112)), null);
                         thumbnails.put(photo.uri(), thumbnail);

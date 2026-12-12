@@ -175,7 +175,7 @@ public final class CardboardActivity extends GvrActivity {
                     library = entries;
                     page = Math.max(0, index) / CardboardPicker.PAGE_SIZE;
                 });
-            } catch (SecurityException inaccessible) {
+            } catch (SecurityException | android.database.SQLException inaccessible) {
                 runOnUiThread(() -> library = List.of(uri));
             }
         });
