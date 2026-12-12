@@ -48,6 +48,10 @@ varying vec2 tileUv;
 varying vec3 imageUv;
 
 void main() {
+    if (imageUv.z <= 0.0) {
+        gl_FragColor = vec4(0.0);
+        return;
+    }
     vec2 uv = imageUv.xy / imageUv.z;
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
         gl_FragColor = vec4(0.0);

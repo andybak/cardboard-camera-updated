@@ -13,6 +13,11 @@ final class SweepPipeline {
     static SweepStitcher prepare(List<SweepStitcher.Frame> frames, SweepStitcher.Calibration camera,
                                  int maximumWidth, SweepStitcher.FrameReader previews,
                                  IntConsumer progress) throws IOException {
+        if (!frames.isEmpty() && frames.get(0).cameraCenter() != null) {
+            // OpenXR already supplies a gravity-aligned orientation and a measured camera path.
+            progress.accept(100);
+            return new SweepStitcher(frames, camera, maximumWidth);
+        }
         LoopClosure.Alignment loop = LoopClosure.align(frames, camera, previews);
         List<SweepStitcher.Frame> aligned = loop.frames();
         var reconstruction = SweepTrajectory.estimate(aligned, camera, previews, progress);

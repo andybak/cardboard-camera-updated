@@ -65,6 +65,7 @@ public final class SweepCheck {
         checkTrackedExposure();
         checkColumnWeights();
         checkImageCoverage();
+        checkHeadsetCoverage();
         checkMeasuredCenters();
         checkSharedTrackBundle();
         checkSharedFocalCalibration();
@@ -263,6 +264,8 @@ public final class SweepCheck {
                 new SweepStitcher.Vector(0, Math.cos(pitch), Math.sin(pitch)));
         require(SweepStitcher.seesBearing(upward, CAMERA, 0, 1),
                 "the bearing test keeps the camera's elevation");
+        require(!SweepStitcher.seesBearing(frame(0, 0), CAMERA, 0, -1),
+                "an image is not projected in the opposite direction from its camera");
         double outside = Math.toRadians(45);
         require(!SweepStitcher.seesBearing(upward, CAMERA, Math.sin(outside), Math.cos(outside)),
                 "the bearing test rejects rays beyond the image bounds");
@@ -286,6 +289,34 @@ public final class SweepCheck {
                 if (Math.abs(bearing) < .35 && raster.pixels()[row + x] == 0xffffffff) foundImage = true;
             }
             require(foundGap && foundImage, "the same panorama contains covered and uncovered columns");
+        }
+    }
+
+    private static void checkHeadsetCoverage() throws IOException {
+        int[] pixels = new int[CAMERA.width() * CAMERA.height()];
+        Arrays.fill(pixels, 0xff808080);
+        var image = new SweepStitcher.Raster(CAMERA.width(), CAMERA.height(), pixels);
+        for (int span : new int[]{32, 300, 360}) {
+            var poses = new ArrayList<SweepStitcher.Frame>();
+            for (var frame : frames(0, span, 2)) {
+                double yaw = frame.yaw();
+                var center = frame.forward().scaled(.16).plus(frame.right().scaled(-.032))
+                        .plus(new SweepStitcher.Vector(.24 * Math.sin(2 * yaw), .30 * Math.sin(yaw), 0));
+                poses.add(new SweepStitcher.Frame(frame.image(), yaw, frame.right(), frame.down(), frame.forward(), center));
+            }
+            for (boolean reverse : new boolean[]{false, true}) {
+                if (reverse) Collections.reverse(poses);
+                var stitcher = SweepPipeline.prepare(poses, CAMERA, 720, path -> image, progress -> {});
+                require((stitcher.crop().width() == stitcher.crop().fullWidth()) == (span == 360),
+                        "a headset panorama wraps only when both eyes cover the full turn");
+                require(stitcher.crop().width() > (span < 40 ? 100 : 470) && stitcher.crop().height() > 80,
+                        "the shared coverage leaves a usable crop");
+                for (boolean right : new boolean[]{false, true}) {
+                    var rendered = stitcher.render(right, path -> image, progress -> {});
+                    require(Arrays.stream(rendered.pixels()).noneMatch(pixel -> (pixel & 255) < 100),
+                            "translation during a headset sweep leaves no black regions in either eye");
+                }
+            }
         }
     }
 

@@ -106,6 +106,7 @@ final class SweepStitcher {
     }
     private record Column(double sin, double cos, Sample sample) {}
     private record RaySource(int index, double angle) {}
+    private record EyeOffsets(double left, double right, double limit) {}
 
     private final List<Frame> frames;
     private final Calibration camera;
@@ -164,8 +165,10 @@ final class SweepStitcher {
         // The original normalizes the first camera to a canvas bearing of 270 degrees.
         panoramaBasisYaw = Math.atan2(capturedForward.x(), capturedForward.y()) + Math.PI / 2;
 
-        List<RaySource> leftRays = rays(cameraCenters, false);
-        List<RaySource> rightRays = rays(cameraCenters, true);
+        boolean headset = frames.get(0).cameraCenter() != null;
+        EyeOffsets offsets = headset ? headsetOffsets() : null;
+        List<RaySource> leftRays = headset ? headsetRays(offsets.left()) : rays(cameraCenters, false);
+        List<RaySource> rightRays = headset ? headsetRays(offsets.right()) : rays(cameraCenters, true);
         if (leftRays.size() < 2 || rightRays.size() < 2) {
             throw new IOException("Too few views cover the horizon in both eyes.");
         }
@@ -173,13 +176,24 @@ final class SweepStitcher {
             requireCoverage(leftRays);
             requireCoverage(rightRays);
         }
-        List<RaySource> leftWithEdges = extendEndViews(leftRays);
-        List<RaySource> rightWithEdges = extendEndViews(rightRays);
-        if (span(leftWithEdges) < TURN && span(rightWithEdges) < TURN) {
-            leftRays = leftWithEdges;
-            rightRays = rightWithEdges;
+        if (!headset) {
+            List<RaySource> leftWithEdges = extendEndViews(leftRays);
+            List<RaySource> rightWithEdges = extendEndViews(rightRays);
+            if (span(leftWithEdges) < TURN && span(rightWithEdges) < TURN) {
+                leftRays = leftWithEdges;
+                rightRays = rightWithEdges;
+            }
         }
-        full = coversFullCircle(leftRays, rightRays, loopMatched);
+        full = headset ? TURN - Math.min(span(leftRays), span(rightRays)) <= MAX_FRAME_GAP
+                : coversFullCircle(leftRays, rightRays, loopMatched);
+        if (headset && !full) {
+            List<RaySource> leftWithEdges = extendHeadsetEndViews(leftRays, offsets.limit());
+            List<RaySource> rightWithEdges = extendHeadsetEndViews(rightRays, offsets.limit());
+            if (span(leftWithEdges) < TURN && span(rightWithEdges) < TURN) {
+                leftRays = leftWithEdges;
+                rightRays = rightWithEdges;
+            }
+        }
         int fullWidth = panoramaWidth(camera, maximumWidth);
         radiansPerPixel = TURN / fullWidth;
         int cropLeft;
@@ -216,6 +230,10 @@ final class SweepStitcher {
             left[x] = new Column(sin, cos, sample(yaw, sin, cos, leftRays));
             right[x] = new Column(sin, cos, sample(yaw, sin, cos, rightRays));
         }
+        if (headset) {
+            crop = headsetCrop(fullWidth, cropLeft, width);
+            return;
+        }
         boolean[] visible = new boolean[frames.size()];
         leftRays.forEach(ray -> visible[ray.index()] = true);
         rightRays.forEach(ray -> visible[ray.index()] = true);
@@ -228,6 +246,54 @@ final class SweepStitcher {
         cropViews.sort(Comparator.comparingDouble(frame -> frame.forward().z()));
         int discard = (int) Math.round(cropViews.size() * .05);
         crop = verticalCrop(cropViews.subList(discard, cropViews.size() - discard), fullWidth, cropLeft, width);
+    }
+
+    private Crop headsetCrop(int fullWidth, int cropLeft, int width) throws IOException {
+        // Keep the rows seen by every contributing source in both eyes, including the seam.
+        ElevationBounds bounds = new ElevationBounds();
+        for (Column[] eye : new Column[][]{left, right}) {
+            for (Column column : eye) {
+                Sample sample = column.sample();
+                if (sample == Sample.UNCOVERED) {
+                    throw new IOException("Some angles were missed. Try a slower, steadier sweep.");
+                }
+                bounds.include(frames.get(sample.first()), column);
+                if (sample.secondWeight() != 0) bounds.include(frames.get(sample.second()), column);
+            }
+        }
+        double margin = Math.toRadians(1);
+        int height = fullWidth / 2;
+        int top = Math.max(0, (int) Math.ceil((.5 - (Math.atan(bounds.upper) - margin) / Math.PI) * height));
+        int bottom = Math.min(height, (int) Math.floor((.5 - (Math.atan(bounds.lower) + margin) / Math.PI) * height));
+        if (bottom - top < Math.max(8, height / 36)) {
+            throw new IOException("Too little of the scene was visible in both eyes. Keep your head level during the sweep.");
+        }
+        return new Crop(fullWidth, cropLeft, top, width, bottom - top);
+    }
+
+    private final class ElevationBounds {
+        private double lower = Double.NEGATIVE_INFINITY;
+        private double upper = Double.POSITIVE_INFINITY;
+
+        void include(Frame frame, Column column) {
+            Vector r = frame.right(), d = frame.down(), f = frame.forward();
+            double x = r.horizontalDot(column.sin(), column.cos()) * camera.fx();
+            double y = d.horizontalDot(column.sin(), column.cos()) * camera.fy();
+            double z = f.horizontalDot(column.sin(), column.cos());
+            double dx = r.z() * camera.fx(), dy = d.z() * camera.fy(), dz = f.z();
+            double cx = camera.cx() + .5, cy = camera.cy() + .5;
+            constrain(z, dz);
+            constrain(x + cx * z, dx + cx * dz);
+            constrain((camera.width() - cx) * z - x, (camera.width() - cx) * dz - dx);
+            constrain(y + cy * z, dy + cy * dz);
+            constrain((camera.height() - cy) * z - y, (camera.height() - cy) * dz - dy);
+        }
+
+        private void constrain(double constant, double slope) {
+            if (slope > 1e-10) lower = Math.max(lower, -constant / slope);
+            else if (slope < -1e-10) upper = Math.min(upper, -constant / slope);
+            else if (constant < 0) lower = Double.POSITIVE_INFINITY;
+        }
     }
 
     private Crop verticalCrop(List<Frame> views, int fullWidth, int left, int width) throws IOException {
@@ -468,6 +534,64 @@ final class SweepStitcher {
         return selectEyeSweep(sources, panoramaBasisYaw);
     }
 
+    private EyeOffsets headsetOffsets() {
+        // Fit one camera orbit to the tracked centers. A fixed angle per eye avoids jumps when
+        // the head translates or the camera briefly passes close to the estimated pivot.
+        double meanX = 0, meanY = 0, meanSin = 0, meanCos = 0;
+        for (Frame frame : frames) {
+            Vector point = frame.nominalCenter();
+            meanX += point.x();
+            meanY += point.y();
+            meanSin += Math.sin(frame.yaw());
+            meanCos += Math.cos(frame.yaw());
+        }
+        meanX /= frames.size();
+        meanY /= frames.size();
+        meanSin /= frames.size();
+        meanCos /= frames.size();
+        double forward = 0, lateral = 0, weight = 0;
+        for (Frame frame : frames) {
+            Vector point = frame.nominalCenter();
+            double x = point.x() - meanX;
+            double y = point.y() - meanY;
+            double sin = Math.sin(frame.yaw()) - meanSin;
+            double cos = Math.cos(frame.yaw()) - meanCos;
+            forward += x * sin + y * cos;
+            lateral += x * cos - y * sin;
+            weight += sin * sin + cos * cos;
+        }
+        double radius = weight > 1e-8 ? Math.hypot(forward, lateral) / weight : 0;
+        double offset = forward > 0 ? Math.atan2(lateral, forward) : 0;
+        double halfWidth = Math.min(camera.cx() + .5, camera.width() - camera.cx() - .5);
+        double maxOffset = .65 * Math.atan(halfWidth / camera.fx());
+        double halfBaseline = EYE_SEPARATION_METERS / 2;
+        double tangent = Math.min(maxOffset, Math.asin(halfBaseline / Math.max(halfBaseline, radius)));
+        offset = Math.max(tangent - maxOffset, Math.min(maxOffset - tangent, offset));
+        return new EyeOffsets(offset + tangent, offset - tangent, maxOffset);
+    }
+
+    private List<RaySource> headsetRays(double offset) {
+        List<RaySource> sources = new ArrayList<>(frames.size());
+        for (int i = 0; i < frames.size(); i++) {
+            Frame frame = frames.get(i);
+            double angle = frame.yaw() + offset;
+            if (seesBearing(frame, camera, Math.sin(angle), Math.cos(angle))) sources.add(new RaySource(i, angle));
+        }
+        return selectEyeSweep(sources, panoramaBasisYaw);
+    }
+
+    private List<RaySource> extendHeadsetEndViews(List<RaySource> rays, double limit) {
+        RaySource first = rays.get(0);
+        RaySource last = rays.get(rays.size() - 1);
+        double low = unwrapBearing(frames.get(first.index()).forward(), first.angle()) - limit;
+        double high = unwrapBearing(frames.get(last.index()).forward(), last.angle()) + limit;
+        List<RaySource> extended = new ArrayList<>(rays.size() + 2);
+        if (low < first.angle()) extended.add(new RaySource(first.index(), low));
+        extended.addAll(rays);
+        if (high > last.angle()) extended.add(new RaySource(last.index(), high));
+        return extended;
+    }
+
     private static List<RaySource> selectEyeSweep(List<RaySource> sources, double panoramaBasisYaw) {
         if (sources.size() < 2) return sources;
 
@@ -624,6 +748,7 @@ final class SweepStitcher {
         double horizontal = Math.sqrt(forward.x() * forward.x() + forward.y() * forward.y());
         Vector ray = new Vector(horizontal * sin, horizontal * cos, forward.z());
         double depth = forward.dot(ray);
+        if (depth <= 0) return false;
         double u = (camera.cx() + .5) + camera.fx() * (frame.right().dot(ray) / depth);
         double v = (camera.cy() + .5) + camera.fy() * (frame.down().dot(ray) / depth);
         return u > 0 && u < camera.width() && v > 0 && v < camera.height();
@@ -672,7 +797,7 @@ final class SweepStitcher {
 
         int color(double elevation) {
             double depth = z + dz * elevation;
-            if (depth == 0) {
+            if (depth <= 0) {
                 return 0;
             }
             double inverseDepth = 1 / depth;
